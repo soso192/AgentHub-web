@@ -8,8 +8,7 @@
 //!
 //! **替换方式按平台分两种**（见 install_staged）：
 //! - Windows：运行中的 exe 被锁住，自己覆盖不了自己 → 下载到 `<原名>.new` → 校验 →
-//!   写一个 .bat → 本进程退出 → 由脚本「备份 → 替换 → 重启」。脚本会把
-//!   `CC_WEB_MCP_CONFIG` 设好再启动，等价于 start.bat 的那一步（否则 MCP 会静默不加载）。
+//!   写一个 .bat → 本进程退出 → 由脚本「备份 → 替换 → 重启」。
 //! - macOS 等其它平台：**直接原地替换**——Unix 下运行中的二进制允许被 rename 覆盖
 //!   （旧 inode 由运行中的进程继续持有），没有 Windows 那种文件锁，不用等进程退出、不用脚本。
 //!   重启看是谁拉起的：由 start.sh 拉起时（它设了 `CC_WEB_RESTART_ON_UPDATE=1`）以退出码 42
@@ -303,7 +302,7 @@ fn write_updater_bat(dir: &Path, exe_name: &str, staged_name: &str, pid: u32) ->
         ">>\"%LOG%\" echo [%DATE% %TIME%] WARN: %BAK% still locked after %WAIT%s; starting anyway".to_string(),
         ">>\"%LOG%\" echo [%DATE% %TIME%]   port 3030 may still be held - if cc-web does not come up, close it and run start.bat".to_string(),
         String::new(),
-        "rem ---- 5) restart via start.bat (it sets CC_WEB_MCP_CONFIG itself) ----".to_string(),
+        "rem ---- 5) restart via start.bat ----".to_string(),
         ":start_new".to_string(),
         "if not exist \"%DIR%start.bat\" goto start_direct".to_string(),
         "start \"\" /d \"%DIR%\" cmd /c \"%DIR%start.bat\"".to_string(),
@@ -311,8 +310,6 @@ fn write_updater_bat(dir: &Path, exe_name: &str, staged_name: &str, pid: u32) ->
         "goto after_start".to_string(),
         ":start_direct".to_string(),
         ">>\"%LOG%\" echo [%DATE% %TIME%] WARN: start.bat not found, starting the exe directly".to_string(),
-        "rem same as start.bat: without it MCP silently will not load".to_string(),
-        "set \"CC_WEB_MCP_CONFIG=%DIR%mcp-servers.json\"".to_string(),
         "start \"\" /d \"%DIR%\" \"%EXE%\"".to_string(),
         ":after_start".to_string(),
         "ping -n 3 127.0.0.1 >nul".to_string(),

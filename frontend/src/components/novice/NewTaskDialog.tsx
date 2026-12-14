@@ -2,7 +2,13 @@ import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Circle, Image as ImageIcon, Loader2, Paperclip, X } from 'lucide-react';
 import { api } from '../../lib/api';
-import { novicePreflight } from '../../lib/novicePrompt';
+import { resolveProjectJdk, jdkSourceLabel } from '../../lib/jdk';
+import {
+  applyEnvSupplement,
+  envSupplementForPrompt,
+  novicePreflight,
+  renderConditionalBlocks,
+} from '../../lib/novicePrompt';
 import { patchApi } from '../../lib/patch';
 import type { ProjectEnv } from '../../lib/types';
 import { firstChars } from '../../lib/utils';
@@ -51,24 +57,33 @@ function buildPrompt(run: {
     package_path: s(env.package_path),
     local_service_address: s(env.local_service_address),
     local_jdk_path: s(env.local_jdk_path),
+    local_jdk_source: jdkSourceLabel(s(env.local_jdk_source)),
+    local_jdk_version: s(env.local_jdk_version) || '未登记',
     local_skill_path: s(env.local_skill_path),
     db_connection: maskDb(s(env.db_connection)),
     debug_address: s(env.debug_address),
     record_url: s(env.record_url),
     turn_dir: run.turn_dir,
     stage_dir: run.stage_dir,
+    need_debug_log: '是',
+    need_diff_report: '是',
+    merge_strip_log: '是',
+    merge_diff_report: '是',
   };
-  if (template && template.trim()) {
-    return template.replace(/\{\{(\w+)\}\}/g, (_match, key: string) => variables[key] ?? '');
-  }
-  return `你是一名实施顾问，请分析并解决下面的产品问题。
+  variables.env_extra = envSupplementForPrompt(template || '', env).join('\n');
+  let prompt = template && template.trim()
+    ? renderConditionalBlocks(template, variables).replace(
+        /\{\{(\w+)\}\}/g,
+        (_match, key: string) => variables[key] ?? ''
+      )
+    : `你是一名实施顾问，请分析并解决下面的产品问题。
 
 【项目环境】
 产品：${variables.product_name} ${variables.product_version}
 项目：${variables.project_name}
 客开代码目录（只读参考）：${variables.code_directory}
 home/war 目录：${variables.package_path}
-本地 JDK：${variables.local_jdk_path || '未登记'}
+本地 JDK：${variables.local_jdk_path || '未登记'}（来源：${variables.local_jdk_source}，版本：${variables.local_jdk_version}）
 调试地址：${variables.debug_address || '未登记'}
 数据库连接：${variables.db_connection || '未登记'}
 录制页面：${variables.record_url || '未录制'}
@@ -88,6 +103,18 @@ ${run.trigger_url || '（未填写）'}
 
 ${run.image_paths?.length ? `【附件】请先用 Read 工具查看以下文件：\n${run.image_paths.map((path) => `- ${path}`).join('\n')}\n` : ''}
 请给出问题根因、排查依据、修复方案和验证步骤。`;
+
+  prompt = applyEnvSupplement(prompt, env);
+  if (!prompt.includes('【JDK 使用规则】')) {
+    prompt += `\n\n【JDK 使用规则】
+1. 编译、运行 Java 时，java_home 必须使用上面的「本地 JDK」路径，不要使用系统默认 java。
+2. 如果本地 JDK 为「未登记」，先停止编译并在结论里说明缺少 JDK，不要猜路径。
+3. 不要因为系统 JAVA_HOME 指向其他版本，就改用其他版本编译。
+4. 使用 java_compile / java-compiler-mcp 时，显式传入 java_home=<本地 JDK>。
+
+本地 JDK：${variables.local_jdk_path || '未登记'}（来源：${variables.local_jdk_source}，版本：${variables.local_jdk_version}）`;
+  }
+  return prompt;
 }
 
 export function NewTaskDialog({
@@ -101,7 +128,13 @@ export function NewTaskDialog({
 }) {
   const navigate = useNavigate();
   const toast = useToast();
-  const { envs, loading: envsLoading, reload: reloadEnvs } = useProjectEnvs();
+  const {
+    envs,
+    loading: envsLoading,
+    loaded: envsLoaded,
+    error: envsError,
+    reload: reloadEnvs,
+  } = useProjectEnvs();
   const createSession = useChatStore((state) => state.createSession);
   const sendMessage = useChatStore((state) => state.sendMessage);
   const registerExternal = useNodeStore((state) => state.registerExternal);
@@ -136,10 +169,18 @@ export function NewTaskDialog({
   }, [open, envs]);
 
   // 没有项目环境时不要让人填空表单，先提示去创建。
+  // 必须等“加载完成且没有错误”才能判定为空；否则刚打开弹窗的加载窗口
+  // 会被误判成“未创建项目环境”。
   useEffect(() => {
-    if (!open || envsLoading) return;
+    if (!open || envsLoading || !envsLoaded || envsError) return;
     if (!envs.length) setNoEnvOpen(true);
-  }, [open, envsLoading, envs.length]);
+  }, [open, envsLoading, envsLoaded, envsError, envs.length]);
+
+  useEffect(() => {
+    if (open && envsError && !envs.length) {
+      toast.error(`项目环境加载失败：${envsError}`);
+    }
+  }, [open, envsError, envs.length, toast]);
 
   const closeAll = () => {
     setNoEnvOpen(false);
@@ -251,15 +292,9 @@ export function NewTaskDialog({
         if (result.path) imagePaths.push(result.path);
       }
 
-      let jdk = env.local_jdk_path || '';
-      if (!jdk && env.package_path) {
-        try {
-          const check = await api.envCheck(env.package_path);
-          if (check.home_jdk?.ok && check.home_jdk.path) jdk = check.home_jdk.path;
-        } catch {
-          /* ignore */
-        }
-      }
+      const jdkInfo = await resolveProjectJdk(env);
+      const jdk = jdkInfo.path;
+      if (jdkInfo.note) toast.error(jdkInfo.note);
 
       const turnDir = joinPath(workspace, 'step01');
       const pseudo = {
@@ -279,6 +314,8 @@ export function NewTaskDialog({
           package_path: env.package_path,
           local_service_address: env.local_service_address,
           local_jdk_path: jdk,
+          local_jdk_source: jdkInfo.source,
+          local_jdk_version: jdkInfo.version,
           local_skill_path: env.local_skill_path,
           db_connection: env.db_connection,
           debug_address: env.debug_address,

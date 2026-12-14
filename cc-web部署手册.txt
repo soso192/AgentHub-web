@@ -98,19 +98,20 @@
 
 【5】启动
 --------------------------------------------------------------------------------
-  双击 start.bat（不要直接双击 cc-web.exe）。
+  双击 start.bat 或直接运行 cc-web.exe 均可。
 
-  为什么：start.bat 会先设置环境变量 CC_WEB_MCP_CONFIG，指向本文件夹的
-  mcp-servers.json，保证 MCP 从本文件夹加载。直接双击 exe 会导致 MCP
-  “静默不加载” —— 界面上完全看不出来，只在日志里留一行提示。
+  MCP 不再通过启动参数注入：桌面壳首次启动时会把随包的 mcp-servers.json
+  注册到 Claude Code 的全局配置 ~/.claude.json（mcpServers）。直接运行
+  cc-web.exe / start.bat 时不会自动注册；如需在非桌面壳环境使用，请把
+  mcp-servers.json 里的 server 手工合并进 ~/.claude.json。
 
   启动后浏览器会自动打开 http://localhost:3030
 
   后台常驻（不弹浏览器）：先设环境变量 CC_WEB_NO_BROWSER=1，再启动 start.bat。
 
   日志位置：C:\Users\<用户名>\.cc-web-dev\logs\cc-web-<日期>.log
-  自检 MCP 是否加载：日志里应有类似一行 —— “已加载 2 个 MCP server（<路径>）”，
-  且路径指向分发包里的 mcp-servers.json。
+  自检 MCP 是否可用：查看 Claude Code 全局配置 ~/.claude.json 的 mcpServers，
+  或运行 `claude mcp list`。
 
 
 【6】网页端首次配置（项目环境）

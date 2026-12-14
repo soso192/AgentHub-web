@@ -14,6 +14,7 @@ import { NodeRunPage } from './pages/NodeRunPage';
 import { AdaptRunPage } from './pages/AdaptRunPage';
 import { WorkflowRunPage } from './pages/WorkflowRunPage';
 import { ServerReplayPage } from './pages/ServerReplayPage';
+import { CodeReviewRunPage } from './pages/CodeReviewRunPage';
 
 function LoadingScreen() {
   return (
@@ -86,6 +87,19 @@ export default function App() {
             <AuthGuard>
               <NodeRunPage />
             </AuthGuard>
+          }
+        />
+        <Route
+          path="/code_review.html"
+          element={
+            edition === 'novice' ? (
+              // 实施版不包含代码审查；即使手输 URL 也回到首页。
+              <Navigate to="/" replace />
+            ) : (
+              <AuthGuard>
+                <CodeReviewRunPage />
+              </AuthGuard>
+            )
           }
         />
         <Route

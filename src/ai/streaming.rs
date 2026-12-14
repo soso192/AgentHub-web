@@ -84,7 +84,7 @@ pub fn process_stream_line(
                 agent_session_id = Some(sid.to_string());
                 log::debug!("[streaming] init: session_id={}", sid);
             }
-            send_event(tx, serde_json::json!({
+            crate::api::event_store::publish(session_id, tx, serde_json::json!({
                 "type": "start",
                 "sessionId": session_id,
                 "model": model,
@@ -105,7 +105,7 @@ pub fn process_stream_line(
                         match block_type {
                             "thinking" => {
                                 if let Some(thinking_text) = block.get("thinking").and_then(|t| t.as_str()) {
-                                    send_event(tx, serde_json::json!({
+                                    crate::api::event_store::publish(session_id, tx, serde_json::json!({
                                         "type": "thinking",
                                         "thinking": thinking_text
                                     }));
@@ -116,7 +116,7 @@ pub fn process_stream_line(
                                 let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("unknown");
                                 let input = block.get("input").cloned().unwrap_or_else(|| serde_json::json!({}));
                                 log::trace!("[streaming] tool_use: name={}", name);
-                                send_event(tx, serde_json::json!({
+                                crate::api::event_store::publish(session_id, tx, serde_json::json!({
                                     "type": "tool_call",
                                     "id": id,
                                     "name": name,
@@ -125,7 +125,7 @@ pub fn process_stream_line(
                             }
                             "text" => {
                                 if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
-                                    send_event(tx, serde_json::json!({
+                                    crate::api::event_store::publish(session_id, tx, serde_json::json!({
                                         "type": "chunk",
                                         "content": text
                                     }));
@@ -150,7 +150,7 @@ pub fn process_stream_line(
                                 if let Some(s) = c.as_str() { s.to_string() }
                                 else { c.to_string() }
                             }).unwrap_or_default();
-                            send_event(tx, serde_json::json!({
+                            crate::api::event_store::publish(session_id, tx, serde_json::json!({
                                 "type": "tool_result",
                                 "id": tool_use_id,
                                 "output": content
@@ -171,13 +171,13 @@ pub fn process_stream_line(
 
             if is_error {
                 log::warn!("[streaming] error result: {}", truncate_utf8(result_text, 100));
-                send_event(tx, serde_json::json!({
+                crate::api::event_store::publish(session_id, tx, serde_json::json!({
                     "type": "error",
                     "message": result_text
                 }));
             } else {
                 log::debug!("[streaming] result sent (len={})", result_text.len());
-                send_event(tx, serde_json::json!({
+                crate::api::event_store::publish(session_id, tx, serde_json::json!({
                     "type": "result",
                     "content": result_text,
                     "model": model

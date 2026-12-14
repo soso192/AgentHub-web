@@ -534,7 +534,7 @@ impl AiAssistant for PiAssistant {
             }
             Err(e) => {
                 log::error!("[pi] failed to spawn: {}", e);
-                send_pi_event(tx, serde_json::json!({
+                crate::api::event_store::publish(session_id, tx, serde_json::json!({
                     "type": "error",
                     "message": format!("Failed to start Pi Agent: {}", e)
                 }));
@@ -617,7 +617,7 @@ impl AiAssistant for PiAssistant {
                         pi_session_id = Some(sid.to_string());
                     }
                     // Notify frontend that streaming has started
-                    send_pi_event(tx, serde_json::json!({
+                    crate::api::event_store::publish(session_id, tx, serde_json::json!({
                         "type": "start",
                         "sessionId": session_id,
                         "model": model
@@ -632,7 +632,7 @@ impl AiAssistant for PiAssistant {
                                 // Send complete thinking block
                                 if let Some(content) = ame.get("content").and_then(|c| c.as_str()) {
                                     if !content.is_empty() {
-                                        send_pi_event(tx, serde_json::json!({
+                                        crate::api::event_store::publish(session_id, tx, serde_json::json!({
                                             "type": "thinking",
                                             "thinking": content
                                         }));
@@ -641,7 +641,7 @@ impl AiAssistant for PiAssistant {
                             }
                             "text_delta" => {
                                 if let Some(delta) = ame.get("delta").and_then(|d| d.as_str()) {
-                                    send_pi_event(tx, serde_json::json!({
+                                    crate::api::event_store::publish(session_id, tx, serde_json::json!({
                                         "type": "chunk",
                                         "content": delta
                                     }));
@@ -664,7 +664,7 @@ impl AiAssistant for PiAssistant {
                                     let id = tool.get("id").and_then(|v| v.as_str()).unwrap_or("");
                                     let name = tool.get("name").and_then(|v| v.as_str()).unwrap_or("unknown");
                                     let input = tool.get("arguments").cloned().unwrap_or(serde_json::Value::Null);
-                                    send_pi_event(tx, serde_json::json!({
+                                    crate::api::event_store::publish(session_id, tx, serde_json::json!({
                                         "type": "tool_call",
                                         "id": id,
                                         "name": name,
@@ -680,7 +680,7 @@ impl AiAssistant for PiAssistant {
                     let tool_id = event.get("toolCallId").and_then(|v| v.as_str()).unwrap_or("");
                     let tool_name = event.get("toolName").and_then(|v| v.as_str()).unwrap_or("unknown");
                     let args = event.get("args").cloned().unwrap_or(serde_json::json!({}));
-                    send_pi_event(tx, serde_json::json!({
+                    crate::api::event_store::publish(session_id, tx, serde_json::json!({
                         "type": "tool_call",
                         "id": tool_id,
                         "name": tool_name,
@@ -693,7 +693,7 @@ impl AiAssistant for PiAssistant {
                         if let Some(s) = r.as_str() { s.to_string() }
                         else { r.to_string() }
                     }).unwrap_or_default();
-                    send_pi_event(tx, serde_json::json!({
+                    crate::api::event_store::publish(session_id, tx, serde_json::json!({
                         "type": "tool_result",
                         "id": tool_id,
                         "output": output
@@ -735,7 +735,7 @@ impl AiAssistant for PiAssistant {
                     // 注意：Pi Agent 可能不会发送 agent_end 事件（取决于 CLI 版本）。
                     // 如果没有 agent_end，流结束时的 fallback 代码会发送累积的文本。
                     log::info!("[pi] agent_end: sending final result, accumulated_text len={}", accumulated_text.len());
-                    send_pi_event(tx, serde_json::json!({
+                    crate::api::event_store::publish(session_id, tx, serde_json::json!({
                         "type": "result",
                         "content": accumulated_text,
                         "model": model
@@ -784,7 +784,7 @@ impl AiAssistant for PiAssistant {
                 log::info!("[pi] >>> SENDING FINAL RESULT (no agent_end), accumulated_text len={}", accumulated_text.len());
                 let receivers = tx.as_ref().map(|t| t.receiver_count()).unwrap_or(0);
                 log::debug!("[pi] >>> receivers before send: {}", receivers);
-                send_pi_event(tx, serde_json::json!({
+                crate::api::event_store::publish(session_id, tx, serde_json::json!({
                     "type": "result",
                     "content": accumulated_text,
                     "model": model
@@ -795,7 +795,7 @@ impl AiAssistant for PiAssistant {
                 // Pi Agent 启动后立即退出，可能是 API Key 未配置或模型不可用
                 let error_msg = "Pi Agent exited without producing output. Check API key and model configuration.".to_string();
                 log::warn!("[pi] >>> SENDING ERROR (no output): {}", error_msg);
-                send_pi_event(tx, serde_json::json!({
+                crate::api::event_store::publish(session_id, tx, serde_json::json!({
                     "type": "error",
                     "message": error_msg
                 }));
@@ -805,7 +805,7 @@ impl AiAssistant for PiAssistant {
                 // 可能是进程被杀或异常退出
                 let error_msg = format!("Pi Agent exited unexpectedly ({} lines processed)", line_count);
                 log::warn!("[pi] >>> SENDING ERROR (unexpected exit): {}", error_msg);
-                send_pi_event(tx, serde_json::json!({
+                crate::api::event_store::publish(session_id, tx, serde_json::json!({
                     "type": "error",
                     "message": error_msg
                 }));
@@ -886,7 +886,4 @@ impl AiAssistant for PiAssistant {
     }
 }
 
-/// 发送 SSE 事件（复用 streaming 模块的统一实现）
-fn send_pi_event(tx: Option<&broadcast::Sender<String>>, event: serde_json::Value) {
-    super::streaming::send_event(tx, event);
-}
+

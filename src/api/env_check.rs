@@ -1,23 +1,24 @@
 //! 环境自检：实施版「环境检查页」/首次启动自检用（开发版也可调）。
 //!
 //! 检查项与判定：
-//! - **claude**：用与智能开发相同的探测逻辑找到 CLI，再执行 `--version`。
-//!   Windows 上兼容 npm 的 `claude.cmd` 和 `node_modules` 的 `node:<cli.js>`。
+//! - **claude**：复用 `ai/claude_runtime.rs` 的统一解析器（查找顺序、版本、能力、
+//!   Git Bash、模型、随包 OCR 都已在校验里完成），输出路径、版本、来源、启动方式、
+//!   能力与建议。环境检查页与实际会话使用同一份缓存结果。
 //! - **python**：依次尝试 `python` / `python3` / `py -3` / `py`（Windows），
 //!   跳过微软商店占位别名。diff-report（差异报告）skill 用它生成 html 报告。
 //!   缺了只是「没有对比报告」，不拦运行。
-//! - **git_bash**：Windows 上按 `CLAUDE_CODE_GIT_BASH_PATH` → PATH（含从
-//!   `Git\cmd\git.exe` 反推安装目录）→ `where git` → 常见安装目录的顺序查找。
+//! - **git_bash**：Windows 上复用统一解析器的 Git Bash 探测；macOS/Linux 查 PATH。
 //! - **java**：`java -version`（PATH）或 `JAVA_HOME`。编译补丁需要 JDK；
 //!   PATH/JAVA_HOME 都没有时前端再去 home 下找（home_jdk 项）。
 //! - **home_jdk**（传了 `home` 时才查）：在 home 目录下**浅层**扫一层 jdk* 目录。
-//!   深扫是 java-compiler-mcp `java_scan_home` 的活，这里只做"一眼能看见"的提示。
 //!
-//! 每个子进程 5s 超时：自检页不能因为某个命令挂住而永远转圈。
+//! 每个子进程都有超时：自检页不能因为某个命令挂住而永远转圈。
 
 use actix_web::{web, HttpResponse};
 use serde::Deserialize;
-use std::time::Duration;
+
+use crate::ai::claude_runtime::{ClaudeRuntime, RuntimeError};
+use crate::AppState;
 
 #[derive(Deserialize)]
 pub struct EnvCheckQuery {
@@ -65,41 +66,16 @@ fn looks_like_store_stub(detail: &str) -> bool {
 }
 
 /// 找 Git Bash（Windows 上 Claude Code 执行命令依赖它）。
-/// 与实际执行 Claude 时共用 `ai/claude.rs::find_git_bash_path`，支持 PATH、
-/// `Git\cmd` 反推安装目录、`where git` 和常见安装位置。
+/// 与实际执行 Claude 时共用 `ai/claude_runtime.rs::detect_git_bash`。
 fn find_git_bash() -> Option<String> {
     #[cfg(windows)]
     {
-        crate::ai::claude::find_git_bash_path()
+        crate::ai::claude_runtime::detect_git_bash().map(|path| path.to_string_lossy().into_owned())
     }
     #[cfg(not(windows))]
     {
         // macOS/Linux：claude 不需要 Git Bash，PATH 里有 bash 就算通过。
         run_version_cmd("bash", &["--version"]).map(|_| "bash（PATH）".to_string())
-    }
-}
-
-/// 按 Claude 实际启动方式跑 `--version`：处理 npm 的 `claude.cmd` 和 node_modules 的 `node:<cli.js>`。
-fn run_claude_version(cmd: &str) -> Option<String> {
-    if let Some(cli_js) = cmd.strip_prefix("node:") {
-        return run_version_cmd("node", &[cli_js, "--version"]);
-    }
-    #[cfg(windows)]
-    {
-        let lowered = cmd.to_lowercase();
-        // npm 的 claude.cmd，以及 PATH 中不带扩展名的裸命令，都要经 cmd.exe 启动。
-        let bare = !cmd.contains('\\') && !cmd.contains('/');
-        if bare || lowered.ends_with(".cmd") || lowered.ends_with(".bat") {
-            return run_version_cmd("cmd.exe", &["/C", cmd, "--version"]);
-        }
-    }
-    run_version_cmd(cmd, &["--version"])
-}
-
-fn display_cmd(cmd: &str) -> String {
-    match cmd.strip_prefix("node:") {
-        Some(cli_js) => format!("node {cli_js}"),
-        None => cmd.to_string(),
     }
 }
 
@@ -156,36 +132,132 @@ fn find_jdk_under_home(home: &str) -> Option<String> {
     None
 }
 
-/// GET /api/env-check?home=<可选的 home 目录>
-pub async fn env_check(query: web::Query<EnvCheckQuery>) -> HttpResponse {
-    // 子进程命令各 5s 超时（spawn_blocking 里用 wait_timeout 语义：Command::output 没有
-    // 超时参数，这里用简单兜底——版本命令正常毫秒级返回；挂住的情况交给前端 fetch 超时）
-    let _ = Duration::from_secs(5);
+fn has_javac(home: &std::path::Path) -> bool {
+    home.join("bin")
+        .join(if cfg!(windows) { "javac.exe" } else { "javac" })
+        .is_file()
+}
 
-    // 与智能开发实际启动 Claude 时共用同一套探测逻辑，避免“检查页说没有、实际能用”。
-    let claude_cmd = tokio::task::spawn_blocking(
-        crate::ai::claude::ClaudeAssistant::resolve_claude_cmd,
-    )
-    .await
-    .unwrap_or(None);
-    let claude_version = match claude_cmd.clone() {
-        Some(cmd) => tokio::task::spawn_blocking(move || run_claude_version(&cmd))
-            .await
-            .unwrap_or(None),
-        None => None,
+/// 在某个版本目录下找真正的 JDK home：目录本身、下一层版本目录、macOS Contents/Home。
+fn find_jdk_home(dir: &std::path::Path) -> Option<String> {
+    if !dir.is_dir() {
+        return None;
+    }
+    if has_javac(dir) {
+        return Some(dir.to_string_lossy().into_owned());
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if has_javac(&path) {
+            return Some(path.to_string_lossy().into_owned());
+        }
+        let mac_home = path.join("Contents").join("Home");
+        if has_javac(&mac_home) {
+            return Some(mac_home.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// 实施版桌面壳随包 JDK：<exe>/jdk/jdk8|jdk17|jdk21/<version>[/Contents/Home]。
+/// 返回候选列表，由前端按产品/版本决定选哪个，避免后端硬编码版本映射。
+fn find_runtime_jdk() -> serde_json::Value {
+    let exe = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(error) => {
+            return serde_json::json!({
+                "ok": false,
+                "detail": format!("无法定位程序目录：{error}"),
+                "candidates": [],
+            })
+        }
     };
-    let claude_item = match (claude_cmd, claude_version) {
-        (Some(cmd), Some(detail)) => serde_json::json!({
-            "ok": true,
-            "detail": format!("{detail}（{}）", display_cmd(&cmd)),
-            "path": display_cmd(&cmd),
-        }),
-        (Some(cmd), None) => serde_json::json!({
+    let Some(dir) = exe.parent() else {
+        return serde_json::json!({ "ok": false, "detail": "程序目录不可用", "candidates": [] });
+    };
+    let base = dir.join("jdk");
+    let mut candidates = Vec::new();
+    for version in ["jdk8", "jdk17", "jdk21"] {
+        if let Some(path) = find_jdk_home(&base.join(version)) {
+            candidates.push(serde_json::json!({ "version": version, "path": path }));
+        }
+    }
+    if candidates.is_empty() {
+        serde_json::json!({
             "ok": false,
-            "detail": format!("已找到 {}，但执行 --version 失败", display_cmd(&cmd)),
-        }),
-        (None, _) => serde_json::json!({ "ok": false, "detail": "未找到 claude 命令，请先安装 Claude Code CLI" }),
-    };
+            "detail": format!("未在 {} 找到可用的内置 JDK（需要 bin/javac）", base.display()),
+            "base": base.to_string_lossy(),
+            "candidates": [],
+        })
+    } else {
+        serde_json::json!({
+            "ok": true,
+            "detail": format!("发现 {} 个内置 JDK", candidates.len()),
+            "base": base.to_string_lossy(),
+            "candidates": candidates,
+        })
+    }
+}
+
+/// Claude 项：成功时给出完整诊断；失败时给出结构化错误与建议。
+/// 保留 `ok` / `detail` / `path` 三个旧字段，兼容现有前端。
+fn claude_item(result: Result<ClaudeRuntime, RuntimeError>) -> serde_json::Value {
+    match result {
+        Ok(runtime) => {
+            let mut json = runtime.diagnostics();
+            if let Some(object) = json.as_object_mut() {
+                let version = runtime
+                    .version
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "未知".to_string());
+                object.insert(
+                    "detail".to_string(),
+                    serde_json::json!(format!(
+                        "{} {}（{}）",
+                        version,
+                        runtime.source.label(),
+                        runtime.launch.display()
+                    )),
+                );
+                object.insert("hint".to_string(), serde_json::Value::Null);
+            }
+            json
+        }
+        Err(error) => {
+            let mut json = error.diagnostics();
+            if let Some(object) = json.as_object_mut() {
+                object.insert("detail".to_string(), serde_json::json!(error.message));
+                object.insert("hint".to_string(), serde_json::json!(error.remediation));
+            }
+            json
+        }
+    }
+}
+
+/// GET /api/env-check?home=<可选的 home 目录>
+pub async fn env_check(
+    query: web::Query<EnvCheckQuery>,
+    data: web::Data<AppState>,
+) -> HttpResponse {
+    // 与智能开发实际启动 Claude 时共用同一份 runtime 缓存，避免"检查页说没有、实际能用"。
+    // 探测会 spawn 子进程，放到 blocking 线程池。
+    let cache = data.claude_runtime.clone();
+    let claude_result = tokio::task::spawn_blocking(move || cache.get_or_detect())
+        .await
+        .unwrap_or_else(|error| {
+            Err(RuntimeError {
+                code: "CLAUDE_DETECT_PANIC".to_string(),
+                message: format!("Claude Code 探测任务异常：{error}"),
+                path: None,
+                remediation: "请重试；若持续失败请查看 cc-web 日志".to_string(),
+                attempts: Vec::new(),
+            })
+        });
+    let claude = claude_item(claude_result);
 
     let python = tokio::task::spawn_blocking(find_python).await.unwrap_or(None);
     let python_item = match python {
@@ -257,12 +329,23 @@ pub async fn env_check(query: web::Query<EnvCheckQuery>) -> HttpResponse {
         None => serde_json::json!({ "ok": false, "detail": "未提供 home 目录，跳过检查", "path": null }),
     };
 
+    let runtime_jdk = tokio::task::spawn_blocking(find_runtime_jdk)
+        .await
+        .unwrap_or_else(|error| {
+            serde_json::json!({
+                "ok": false,
+                "detail": format!("内置 JDK 探测任务异常：{error}"),
+                "candidates": [],
+            })
+        });
+
     HttpResponse::Ok().json(serde_json::json!({
         "success": true,
-        "claude": claude_item,
+        "claude": claude,
         "python": python_item,
         "java": java,
         "git_bash": git_bash_item,
         "home_jdk": home_jdk,
+        "runtime_jdk": runtime_jdk,
     }))
 }

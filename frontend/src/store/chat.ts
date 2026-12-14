@@ -2,10 +2,14 @@ import { create } from 'zustand';
 import {
   api,
   ApiError,
-  openSessionStream,
   type SessionSummary,
   type SessionDetail,
 } from '../lib/api';
+import {
+  refreshSubscriptions as refreshSessionStreamSubscriptions,
+  subscribe as subscribeSessionStream,
+  waitForSubscriptions as waitForSessionStreamSubscription,
+} from '../lib/sessionStreamManager';
 import type {
   AssistantInfo,
   ContentBlock,
@@ -48,6 +52,10 @@ export interface ChatView {
   error?: string;
   queue: string[];
   agentSessionId?: string | null;
+  /** 导入会话自带的产物目录。 */
+  artifactDir?: string | null;
+  /** SSE 断开后的非错误提示，例如“实时连接已断开，正在同步会话内容…”。 */
+  liveNotice?: string;
 }
 
 export interface Panel {
@@ -64,6 +72,7 @@ interface StreamRuntime {
   lastHeartbeat: number;
   lastEventAt: number;
   retried: boolean;
+  startedAt: number;
 }
 
 interface ChatState {
@@ -186,7 +195,10 @@ function closeRuntime(sessionId: string) {
   const runtime = streams.get(sessionId);
   if (!runtime) return;
   runtime.finished = true;
-  runtime.timers.forEach((timer) => window.clearInterval(timer));
+  runtime.timers.forEach((timer) => {
+    window.clearInterval(timer);
+    window.clearTimeout(timer);
+  });
   try {
     runtime.close();
   } catch {
@@ -222,21 +234,43 @@ export const useChatStore = create<ChatState>((set, get) => {
       lastHeartbeat: Date.now(),
       lastEventAt: Date.now(),
       retried: false,
+      startedAt: Date.now(),
     };
     streams.set(sessionId, runtime);
-    patchView(set, sessionId, { streaming: true, startedAt: Date.now(), error: undefined });
+    patchView(set, sessionId, {
+      streaming: true,
+      startedAt: Date.now(),
+      error: undefined,
+      liveNotice: undefined,
+    });
+
+    const clientRequestId =
+      globalThis.crypto?.randomUUID?.() || `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
     const sendPrompt = async () => {
       if (!prompt || runtime.promptSent) return;
       runtime.promptSent = true;
+      const started = Date.now();
       try {
-        const result = await api.agent.start(sessionId, prompt, displayContent);
+        // 先确保后端已经登记这个会话的全局订阅，再发 prompt；
+        // 最多等 3 秒，避免订阅接口异常时把 prompt 永远卡住。
+        await Promise.race([
+          waitForSessionStreamSubscription(),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 3000)),
+        ]);
+        console.info('[cc-web][chat] submit prompt', {
+          sessionId,
+          waitedMs: Date.now() - started,
+          promptChars: prompt.length,
+        });
+        const result = await api.agent.start(sessionId, prompt, displayContent, clientRequestId);
         if (result && result.success === false) {
           patchView(set, sessionId, { error: (result as { error?: string }).error || '发送失败' });
           void finalize(sessionId);
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        console.error('[cc-web][chat] submit prompt failed', { sessionId, error: message });
         patchView(set, sessionId, { error: message });
         void finalize(sessionId);
       }
@@ -244,16 +278,31 @@ export const useChatStore = create<ChatState>((set, get) => {
 
     const handleEvent = (event: StreamEvent) => {
       if (runtime.finished) return;
-      runtime.eventCount += 1;
-      runtime.lastEventAt = Date.now();
+      // 全局心跳只代表连接活着，不代表这个会话还在产出事件。
+      // 不能用心跳刷新 lastEventAt，否则订阅丢失的会话会一直卡在 streaming。
+      if (event.type !== 'heartbeat' && event.type !== 'connected') {
+        runtime.eventCount += 1;
+        runtime.lastEventAt = Date.now();
+        if (get().views[sessionId]?.liveNotice) {
+          patchView(set, sessionId, { liveNotice: undefined });
+        }
+      }
 
       switch (event.type) {
         case 'connected':
           runtime.lastHeartbeat = Date.now();
-          if (prompt && !runtime.promptSent) void sendPrompt();
+          patchView(set, sessionId, { liveNotice: undefined });
           break;
         case 'heartbeat':
           runtime.lastHeartbeat = Date.now();
+          break;
+        case 'queued':
+          patchView(set, sessionId, {
+            liveNotice:
+              typeof event.message === 'string'
+                ? event.message
+                : '并发会话已满，正在排队等待空闲槽位…',
+          });
           break;
         case 'start': {
           const agentSessionId =
@@ -317,6 +366,7 @@ export const useChatStore = create<ChatState>((set, get) => {
           break;
         }
         case 'stream_end': {
+          console.info('[cc-web][chat] stream_end', { sessionId, events: runtime.eventCount });
           void finalize(sessionId);
           break;
         }
@@ -334,7 +384,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     const finalize = async (id: string) => {
       if (runtime.finished) return;
       closeRuntime(id);
-      patchView(set, id, { streaming: false, startedAt: undefined });
+      patchView(set, id, { streaming: false, startedAt: undefined, liveNotice: undefined });
       await sleep(220);
       try {
         await get().loadSession(id, { silent: true });
@@ -362,19 +412,68 @@ export const useChatStore = create<ChatState>((set, get) => {
       openStream(id, next);
     };
 
-    runtime.close = openSessionStream(sessionId, {
-      onEvent: handleEvent,
-      onError: () => {
+    // SSE 断开或本会话长时间没有事件时，轮询同步已落盘内容；只读，不重复提交 prompt。
+    let syncStarted = false;
+    const startSyncPolling = () => {
+      if (runtime.finished || syncStarted) return;
+      syncStarted = true;
+      console.warn('[cc-web][chat] session event watchdog triggered', {
+        sessionId,
+        silentMs: Date.now() - runtime.lastEventAt,
+        events: runtime.eventCount,
+      });
+      // 可能是这个会话的动态订阅丢了；先把当前完整订阅集合再推一次。
+      refreshSessionStreamSubscriptions();
+      patchView(set, sessionId, { liveNotice: '实时事件暂未到达，正在同步会话内容…' });
+      const timer = window.setInterval(async () => {
         if (runtime.finished) return;
-        if (!runtime.promptSent && !runtime.retried) {
-          runtime.retried = true;
-          window.setTimeout(() => {
-            closeRuntime(sessionId);
-            openStream(sessionId, prompt);
-          }, 1000);
+        try {
+          await get().loadSession(sessionId, { silent: true });
+          const state = await api.agent.state(sessionId);
+          if (!state.state?.isStreaming) {
+            await finalize(sessionId);
+          }
+        } catch {
+          // 状态接口暂时不可用：保留提示，稍后继续尝试。
         }
-      },
-    });
+      }, 3000);
+      runtime.timers.push(timer);
+    };
+
+    // 同一会话由 sessionStreamManager 统一维护一条 EventSource，
+    // 聊天页和 nodeRuns 共享，避免同一任务开两条 SSE 把浏览器连接数打满。
+    // 新 prompt 开始前先取当前会话的 lastSeq；全局 SSE 补播历史事件时，
+    // 只处理 lastSeq 之后的事件，避免上一轮的 stream_end 误结束新一轮。
+    void (async () => {
+      let sinceSeq = 0;
+      if (prompt) {
+        try {
+          const state = await api.agent.state(sessionId);
+          sinceSeq = Number(
+            (state.state as { lastSeq?: number } | undefined)?.lastSeq
+          ) || 0;
+        } catch {
+          /* 状态接口失败时退化为从 0 开始；后端事件日志仍可补播 */
+        }
+      }
+      if (runtime.finished) return;
+      runtime.close = subscribeSessionStream(
+        sessionId,
+        {
+          onOpen: () => {
+            runtime.lastHeartbeat = Date.now();
+          },
+          onEvent: handleEvent,
+          onError: () => {
+            if (runtime.finished) return;
+            // prompt 已独立提交；断线只启动轮询同步，不再依赖 connected 补发。
+            startSyncPolling();
+          },
+        },
+        { sinceSeq }
+      );
+      if (prompt) void sendPrompt();
+    })();
 
     // 无事件超时：只收到 connected 时向后端确认是否仍在流式
     const noEventTimer = window.setTimeout(async () => {
@@ -409,7 +508,31 @@ export const useChatStore = create<ChatState>((set, get) => {
       }
     }, 30_000);
 
-    runtime.timers.push(noEventTimer, heartbeatTimer, safetyTimer);
+    // 单会话事件看门狗：全局 SSE 连接活着，不代表这个会话的事件没丢。
+    // 超过 8 秒没有本会话事件就启动轮询，避免界面永远停在 streaming。
+    const eventWatchdog = window.setInterval(() => {
+      if (runtime.finished) return;
+      if (Date.now() - runtime.lastEventAt > 8_000) startSyncPolling();
+    }, 4_000);
+
+    // 最终兜底：不依赖 SSE 是否送达，直接问后端这个会话还在不在跑。
+    // 用户刷新页面能看到结果，说明后端已经结束、只是当前页面没收到流事件；
+    // 这个轮询会在 3 秒内发现 isStreaming=false 并 finalize/加载完整消息。
+    const statePoll = window.setInterval(async () => {
+      if (runtime.finished || !runtime.promptSent) return;
+      if (Date.now() - runtime.startedAt < 3_000) return;
+      try {
+        const state = await api.agent.state(sessionId);
+        if (!state.state?.isStreaming) {
+          console.info('[cc-web][chat] state poll detected turn finished', { sessionId });
+          await finalize(sessionId);
+        }
+      } catch {
+        /* 下一次再试 */
+      }
+    }, 2_500);
+
+    runtime.timers.push(noEventTimer, heartbeatTimer, safetyTimer, eventWatchdog, statePoll);
   };
 
   return {
@@ -509,6 +632,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       try {
         const detail: SessionDetail = await api.sessions.get(id);
         const active = streams.has(id);
+        const currentAgentSessionId = get().views[id]?.agentSessionId;
         let messages = detail.messages || [];
         let liveBlocks = get().views[id]?.liveBlocks ?? [];
 
@@ -531,6 +655,8 @@ export const useChatStore = create<ChatState>((set, get) => {
           streaming: active,
           loading: false,
           loaded: true,
+          agentSessionId: detail.agent_session_id ?? currentAgentSessionId ?? null,
+          artifactDir: detail.artifact_dir ?? null,
         });
         writeStorage(CURRENT_KEY, id);
       } catch (error) {
@@ -577,9 +703,15 @@ export const useChatStore = create<ChatState>((set, get) => {
       if (!view) {
         await get().loadSession(id);
       }
-      if (streams.has(id)) {
-        patchView(set, id, (current) => ({ queue: [...current.queue, message] }));
-        return;
+      const active = streams.get(id);
+      if (active && !active.finished) {
+        // 5 秒内还没提交 prompt 的流视为失效连接，不能让它把后续消息永久排队。
+        const stale = !active.promptSent && Date.now() - active.startedAt > 5000;
+        if (!stale) {
+          patchView(set, id, (current) => ({ queue: [...current.queue, message] }));
+          return;
+        }
+        closeRuntime(id);
       }
       patchView(set, id, (current) => ({
         messages: [
@@ -638,6 +770,7 @@ export const useChatStore = create<ChatState>((set, get) => {
         assistant,
         streaming: switched ? true : get().views[id]?.streaming,
         startedAt: switched ? Date.now() : get().views[id]?.startedAt,
+        agentSessionId: switched ? null : get().views[id]?.agentSessionId,
       });
       // 切换成功后后端会立刻流式输出一段上下文确认；先接 SSE，再拉会话，避免漏事件
       if (switched) get().attachStream(id);

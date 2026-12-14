@@ -1,4 +1,4 @@
-use super::archive::{payload_path, read_installpatch, scan_archive, JarIndex};
+use super::archive::{payload_path, read_installpatch, scan_archive};
 use super::detect::detect_env;
 use super::mapping::Mapper;
 use super::model::{
@@ -32,9 +32,6 @@ fn count_stats(archives: &[ArchivePlan]) -> PlanStats {
                 "error" => stats.errors += 1,
                 _ => {}
             }
-            if entry.shadow_jar.is_some() && matches!(entry.status.as_str(), "add" | "replace") {
-                stats.shadow += 1;
-            }
         }
         stats.errors += archive.errors.len();
     }
@@ -56,7 +53,6 @@ pub fn preflight(
     }
     let env = detect_env(target, edition_hint)?;
     fs::create_dir_all(staging.join("payload"))?;
-    let mut jar_index = JarIndex::new(Path::new(&env.app_root));
     let mut archives = Vec::new();
     let mut seen_targets: HashMap<String, String> = HashMap::new();
     let mut warnings = Vec::new();
@@ -84,7 +80,6 @@ pub fn preflight(
             name,
             &mapper,
             staging,
-            &mut jar_index,
             &mut seen_targets,
         ) {
             Ok(plan) => archives.push(plan),

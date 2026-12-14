@@ -114,7 +114,12 @@ export function NodeTab({ edition }: { edition: 'dev' | 'novice' }) {
   const rerun = useNodeStore((state) => state.rerun);
   const abort = useNodeStore((state) => state.abort);
   const remove = useNodeStore((state) => state.remove);
-  const { envs, loading: envsLoading } = useProjectEnvs();
+  const {
+    envs,
+    loading: envsLoading,
+    loaded: envsLoaded,
+    error: envsError,
+  } = useProjectEnvs();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const [formOpen, setFormOpen] = useState(false);
@@ -156,10 +161,14 @@ export function NodeTab({ edition }: { edition: 'dev' | 'novice' }) {
   // 从左侧「创建开发任务」进入：/?tab=node&new=1 自动打开新建表单。
   // 等项目环境加载完成后再判断：没有环境时提示先创建，不能直接打开空表单。
   useEffect(() => {
-    if (searchParams.get('new') !== '1' || envsLoading) return;
+    if (searchParams.get('new') !== '1' || envsLoading || !envsLoaded) return;
     const next = new URLSearchParams(searchParams);
     next.delete('new');
     setSearchParams(next, { replace: true });
+    if (envsError) {
+      toast.error(`项目环境加载失败：${envsError}`);
+      return;
+    }
     if (!envs.length) {
       setFormOpen(false);
       setNoEnvOpen(true);
@@ -170,7 +179,7 @@ export function NodeTab({ edition }: { edition: 'dev' | 'novice' }) {
       env_id: current.env_id || String(envs[0]?.id || ''),
     }));
     setFormOpen(true);
-  }, [searchParams, setSearchParams, envs, envsLoading]);
+  }, [searchParams, setSearchParams, envs, envsLoading, envsLoaded, envsError, toast]);
 
   const visibleRuns = useMemo(() => {
     const list = edition === 'novice' ? runs.filter((run) => run.edition === 'novice') : runs;
@@ -212,7 +221,14 @@ export function NodeTab({ edition }: { edition: 'dev' | 'novice' }) {
   };
 
   const openTaskForm = () => {
-    if (envsLoading) return;
+    if (envsLoading || !envsLoaded) {
+      toast.info('正在加载项目环境，请稍候…');
+      return;
+    }
+    if (envsError && !envs.length) {
+      toast.error(`项目环境加载失败：${envsError}`);
+      return;
+    }
     if (!envs.length) {
       setFormOpen(false);
       setNoEnvOpen(true);

@@ -97,6 +97,8 @@ pub async fn get_session(
             "messages": messages,
             "created": session.created_at.to_rfc3339(),
             "modified": session.updated_at.to_rfc3339(),
+            "agent_session_id": session.agent_session_id.clone(),
+            "artifact_dir": session.artifact_dir.clone(),
         }))
     } else {
         HttpResponse::NotFound().json(serde_json::json!({

@@ -1,10 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   Bot,
+  Check,
+  Copy,
+  Download,
   FolderOpen,
   GitMerge,
   MessageSquarePlus,
   PackageCheck,
+  RefreshCw,
   Sparkles,
   WifiOff,
 } from 'lucide-react';
@@ -21,6 +25,7 @@ import { Composer } from './Composer';
 import { MergeDialog } from './MergeDialog';
 import { ChatPatchDeployDialog } from './ChatPatchDeployDialog';
 import { MessageList } from './MessageList';
+import { SessionExportDialog } from './SessionExportDialog';
 
 export interface ChatPanelProps {
   sessionId: string | null;
@@ -47,6 +52,7 @@ export function ChatPanel({
   const globalCwd = useChatStore((state) => state.cwd);
   const createSession = useChatStore((state) => state.createSession);
   const loadSession = useChatStore((state) => state.loadSession);
+  const refreshSessions = useChatStore((state) => state.refreshSessions);
   const sendMessage = useChatStore((state) => state.sendMessage);
   const abort = useChatStore((state) => state.abort);
   const switchAssistant = useChatStore((state) => state.switchAssistant);
@@ -58,6 +64,9 @@ export function ChatPanel({
   const [newCwd, setNewCwd] = useState(globalCwd);
   const [picking, setPicking] = useState(false);
   const [creating, setCreating] = useState(false);
+  const [cwdCopied, setCwdCopied] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
 
   const nodeRuns = useNodeStore((state) => state.runs);
   const nodeRunsLoaded = useNodeStore((state) => state.initialized);
@@ -71,6 +80,36 @@ export function ChatPanel({
   const assistant = view?.assistant || summary?.assistant || globalAssistant;
   const streaming = view?.streaming ?? summary?.isStreaming ?? false;
   const cwd = view?.cwd || summary?.cwd || '';
+  const agentSessionId = view?.agentSessionId || summary?.agent_session_id || '';
+  const ccSessionId = sessionId || '';
+  const agentName = assistantLabel(assistant);
+
+  const copyCwd = async () => {
+    if (!cwd) return;
+    try {
+      await navigator.clipboard.writeText(cwd);
+      setCwdCopied(true);
+      window.setTimeout(() => setCwdCopied(false), 1500);
+      toast.success('工作目录已复制');
+    } catch {
+      toast.error('复制失败，请手动选择目录文本');
+    }
+  };
+
+  const refreshSession = async () => {
+    if (!sessionId) return;
+    setRefreshing(true);
+    try {
+      await loadSession(sessionId, { silent: false });
+      await refreshSessions();
+      const state = await api.agent.state(sessionId);
+      if (state.state?.isStreaming) attachStream(sessionId, true);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '刷新会话失败');
+    } finally {
+      setRefreshing(false);
+    }
+  };
   // 当前会话对应的开发版智能开发任务（合并按钮只在这类会话里出现）。
   const deviceRun = sessionId
     ? nodeRuns.find(
@@ -106,7 +145,8 @@ export function ChatPanel({
     if (!/\/temp\/node\/[^/]+$/i.test(normalized)) return '';
     return `${normalized}/step01`;
   })();
-  const artifactDir = runArtifactDir || workflowArtifactDir || noviceTaskDir;
+  const sessionArtifactDir = String(view?.artifactDir || '').trim();
+  const artifactDir = runArtifactDir || workflowArtifactDir || noviceTaskDir || sessionArtifactDir;
   const nodeStreaming = useNodeStore((state) =>
     deviceRun ? Boolean(state.streaming[deviceRun.id]) : false
   );
@@ -349,14 +389,63 @@ export function ChatPanel({
                 <span className="badge badge-muted shrink-0">空闲</span>
               )}
             </div>
-            <div className="mt-0.5 flex items-center gap-1 text-[10.5px] text-ink-3">
-              <FolderOpen size={10} />
-              <span className="max-w-[360px] truncate font-mono" title={cwd}>
-                {cwd}
+            <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] text-ink-3">
+              <span className="inline-flex min-w-0 items-center gap-1">
+                <FolderOpen size={10} className="shrink-0" />
+                <span
+                  className={cn('truncate font-mono', compact ? 'max-w-[200px]' : 'max-w-[360px]')}
+                  title={cwd}
+                >
+                  {cwd}
+                </span>
+                {cwd && (
+                  <button
+                    type="button"
+                    onClick={() => void copyCwd()}
+                    className="shrink-0 rounded p-0.5 text-ink-3 transition-colors hover:text-accent"
+                    title={cwdCopied ? '已复制' : '复制工作目录'}
+                    aria-label="复制工作目录"
+                  >
+                    {cwdCopied ? <Check size={11} className="text-success" /> : <Copy size={11} />}
+                  </button>
+                )}
+              </span>
+              <span className="inline-flex min-w-0 items-center gap-1" title={ccSessionId}>
+                <span className="shrink-0">CC-Web</span>
+                <span className="max-w-[200px] truncate font-mono text-ink-2">{ccSessionId}</span>
+              </span>
+              <span
+                className="inline-flex min-w-0 items-center gap-1"
+                title={agentSessionId || '尚未生成'}
+              >
+                <span className="shrink-0">{agentName}</span>
+                <span className="max-w-[200px] truncate font-mono text-ink-2">
+                  {agentSessionId || '未生成'}
+                </span>
               </span>
             </div>
           </div>
           <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setExportOpen(true)}
+              disabled={!sessionId}
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-surface-2 text-ink-2 transition-colors hover:border-accent/50 hover:bg-accent-soft hover:text-accent disabled:opacity-50"
+              title="导出会话"
+              aria-label="导出会话"
+            >
+              <Download size={15} />
+            </button>
+            <button
+              type="button"
+              onClick={() => void refreshSession()}
+              disabled={refreshing || !sessionId}
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-surface-2 text-ink-2 transition-colors hover:border-accent/50 hover:bg-accent-soft hover:text-accent disabled:opacity-50"
+              title="刷新会话"
+              aria-label="刷新会话"
+            >
+              {refreshing ? <Spinner size={14} /> : <RefreshCw size={15} />}
+            </button>
             <Select
               className="w-[150px]"
               value={assistant}
@@ -369,6 +458,13 @@ export function ChatPanel({
               title="切换助手"
             />
           </div>
+        </div>
+      )}
+
+      {view.liveNotice && (
+        <div className="flex items-center gap-2 border-b border-line bg-surface-2 px-4 py-1.5 text-[11.5px] text-ink-3">
+          <WifiOff size={12} />
+          <span>{view.liveNotice}</span>
         </div>
       )}
 
@@ -417,6 +513,14 @@ export function ChatPanel({
           onClose={() => setPatchDeployOpen(false)}
         />
       )}
+
+      <SessionExportDialog
+        open={exportOpen}
+        sessionId={sessionId}
+        sessionName={title}
+        artifactDir={artifactDir}
+        onClose={() => setExportOpen(false)}
+      />
 
       {mergeRun && (
         <MergeDialog

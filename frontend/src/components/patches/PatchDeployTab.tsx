@@ -109,11 +109,6 @@ function entryBadges(entry: PatchDeployEntry) {
       {entry.status === 'add' && <Badge tone="success">新增</Badge>}
       {entry.status === 'ignored' && <Badge tone="muted">忽略</Badge>}
       {entry.status === 'error' && <Badge tone="danger">错误</Badge>}
-      {entry.shadow_jar && (
-        <Badge tone="accent" title={`jar: ${entry.shadow_jar}`}>
-          jar内同名类
-        </Badge>
-      )}
     </>
   );
 }
@@ -1312,7 +1307,6 @@ export function PatchDeployTab() {
             <div className="flex flex-wrap gap-2">
               <Badge tone="warning">已存在 {plan.stats.replace}</Badge>
               <Badge tone="success">新增 {plan.stats.add}</Badge>
-              <Badge tone="accent">jar内同名类 {plan.stats.shadow}</Badge>
               <Badge tone="muted">忽略 {plan.stats.ignored}</Badge>
               {plan.stats.errors > 0 && <Badge tone="danger">错误 {plan.stats.errors}</Badge>}
             </div>
@@ -1438,7 +1432,6 @@ export function PatchDeployTab() {
                     </div>
                     <div className="text-[10.5px] text-ink-3">
                       {file.action === 'replace' ? '已备份并替换' : '新增'}
-                      {file.shadow_jar ? ` · jar: ${file.shadow_jar}` : ''}
                     </div>
                   </div>
                   <div className="shrink-0">{actionBadge(file)}</div>

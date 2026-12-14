@@ -15,6 +15,7 @@ import {
   PackageSearch,
   Server,
   Settings2,
+  ShieldCheck,
   Smartphone,
   Sparkles,
   UploadCloud,
@@ -93,6 +94,13 @@ export function buildDevTabs({
       visible: true,
     },
     { key: 'smart', label: '智能分析', icon: <Sparkles size={14} />, visible: can('smart') },
+    {
+      key: 'review',
+      label: '代码审查',
+      icon: <ShieldCheck size={14} />,
+      // 代码审查只在开发版提供；实施版即使有 review 菜单权限也不显示。
+      visible: edition !== 'novice' && can('review'),
+    },
     {
       key: 'search',
       label: '普通检索',

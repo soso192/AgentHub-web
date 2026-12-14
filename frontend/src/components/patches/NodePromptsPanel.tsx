@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Eye, Pencil, Plus, Power, Trash2 } from 'lucide-react';
 import { patchApi } from '../../lib/patch';
-import type { NodePromptConfig } from '../../lib/types';
+import type { NodePromptConfig, PromptVariable } from '../../lib/types';
 import { Button, ConfirmDialog, Dialog, Input } from '../ui';
 import { useToast } from '../ui/toast';
 import { DataTable, type Column } from './DataTable';
@@ -77,6 +77,11 @@ export function NodePromptsPanel() {
   const [deleting, setDeleting] = useState<NodePromptConfig | null>(null);
   const [preview, setPreview] = useState<{ text: string; missing: string[] } | null>(null);
   const [saving, setSaving] = useState(false);
+  const [variables, setVariables] = useState<PromptVariable[]>([]);
+  const [varFilter, setVarFilter] = useState('');
+  const [customOpen, setCustomOpen] = useState(false);
+  const [customForm, setCustomForm] = useState({ key: '', label: '', group: '项目', example: '', value: '' });
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [form, setForm] = useState({
     product_name: '',
     version_scope: '*',
@@ -87,6 +92,90 @@ export function NodePromptsPanel() {
   });
 
   const stages = edition === 'novice' ? NOVICE_STAGES : DEV_STAGES;
+
+  const loadVariables = async (targetEdition: 'dev' | 'novice' = edition) => {
+    try {
+      let rows = await patchApi.promptVariables(targetEdition).catch(() => [] as PromptVariable[]);
+      if (!rows.length) {
+        await patchApi.seedPromptVariables().catch(() => undefined);
+        rows = await patchApi.promptVariables(targetEdition).catch(() => [] as PromptVariable[]);
+      }
+      setVariables(rows);
+    } catch {
+      setVariables([]);
+    }
+  };
+
+  useEffect(() => {
+    void loadVariables(edition);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [edition]);
+
+  const insertAtCursor = (text: string) => {
+    const element = textareaRef.current;
+    if (!element) {
+      setForm((current) => ({ ...current, content: current.content + text }));
+      return;
+    }
+    const start = element.selectionStart ?? form.content.length;
+    const end = element.selectionEnd ?? start;
+    const next = form.content.slice(0, start) + text + form.content.slice(end);
+    setForm((current) => ({ ...current, content: next }));
+    requestAnimationFrame(() => {
+      element.focus();
+      const position = start + text.length;
+      element.setSelectionRange(position, position);
+    });
+  };
+
+  const conditionVariables = [
+    { key: 'need_debug_log', label: '阶段一：是否补排查日志' },
+    { key: 'need_diff_report', label: '阶段一：是否生成差异报告' },
+    { key: 'merge_strip_log', label: '阶段二：是否剥离排查日志' },
+    { key: 'merge_diff_report', label: '阶段二：是否生成差异报告' },
+  ];
+
+  const groupedVariables = useMemo(() => {
+    const keyword = varFilter.trim().toLowerCase();
+    const filtered = variables.filter((item) => {
+      if (item.insertable === false || item.status === 0) return false;
+      if (!keyword) return true;
+      return `${item.variable_key} ${item.label} ${item.group_name} ${item.example || ''}`
+        .toLowerCase()
+        .includes(keyword);
+    });
+    const groups = new Map<string, PromptVariable[]>();
+    filtered.forEach((item) => {
+      const list = groups.get(item.group_name) || [];
+      list.push(item);
+      groups.set(item.group_name, list);
+    });
+    return Array.from(groups.entries());
+  }, [variables, varFilter]);
+
+  const saveCustomVariable = async () => {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(customForm.key.trim())) {
+      toast.error('变量 key 只能包含字母、数字、下划线，且不能以数字开头');
+      return;
+    }
+    try {
+      await patchApi.savePromptVariable({
+        variable_key: customForm.key.trim(),
+        label: customForm.label.trim() || customForm.key.trim(),
+        group_name: customForm.group || '其他',
+        example: customForm.example || undefined,
+        default_value: customForm.value,
+        edition,
+        source: 'custom',
+        status: 1,
+      });
+      toast.success('自定义变量已保存');
+      setCustomForm({ key: '', label: '', group: '项目', example: '', value: '' });
+      await loadVariables(edition);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '保存变量失败');
+    }
+  };
 
   const load = async (targetEdition: 'dev' | 'novice' = edition) => {
     setLoading(true);
@@ -360,14 +449,161 @@ export function NodePromptsPanel() {
             </div>
           </div>
           <div>
-            <label className="mb-1 block text-[12px] font-medium text-ink-2">提示词内容</label>
-            <textarea
-              value={form.content}
-              onChange={(event) => setForm({ ...form, content: event.target.value })}
-              rows={16}
-              className="input h-auto py-2 font-mono text-[12px] leading-5"
-              placeholder="支持 {{product_name}}、{{problem_desc}}、{{code_directory}} 等变量"
-            />
+            <div className="mb-1 flex flex-wrap items-center gap-2">
+              <label className="text-[12px] font-medium text-ink-2">提示词内容</label>
+              <select
+                defaultValue=""
+                className="input h-7 w-[220px] py-0 text-[11px]"
+                onChange={(event) => {
+                  const key = event.target.value;
+                  if (!key) return;
+                  insertAtCursor(`{{${key}}}`);
+                  event.currentTarget.value = '';
+                }}
+              >
+                <option value="">插入变量…</option>
+                {variables
+                  .filter((item) => item.insertable !== false && item.status !== 0)
+                  .map((item) => (
+                    <option key={item.variable_key} value={item.variable_key}>
+                      {item.group_name} · {item.label || item.variable_key}（{item.variable_key}）
+                    </option>
+                  ))}
+              </select>
+              <select
+                defaultValue=""
+                className="input h-7 w-[220px] py-0 text-[11px]"
+                onChange={(event) => {
+                  const key = event.target.value;
+                  if (!key) return;
+                  insertAtCursor(`{{#if ${key}}}\n...\n{{else}}\n...\n{{/if}}`);
+                  event.currentTarget.value = '';
+                }}
+              >
+                <option value="">插入条件块…</option>
+                {conditionVariables.map((item) => (
+                  <option key={item.key} value={item.key}>
+                    {item.label}（{item.key}）
+                  </option>
+                ))}
+              </select>
+              <Button size="sm" variant="ghost" onClick={() => setCustomOpen(true)}>
+                变量字典
+              </Button>
+            </div>
+            <div className="grid grid-cols-1 gap-2 lg:grid-cols-[1fr_260px]">
+              <textarea
+                ref={textareaRef}
+                value={form.content}
+                onChange={(event) => setForm({ ...form, content: event.target.value })}
+                rows={16}
+                className="input h-auto py-2 font-mono text-[12px] leading-5"
+                placeholder="支持 {{product_name}}、{{problem_desc}}、{{code_directory}} 等变量；条件：{{#if need_debug_log}}...{{/if}}"
+              />
+              <div className="max-h-[380px] overflow-auto rounded-lg border border-line p-2">
+                <Input
+                  value={varFilter}
+                  onChange={(event) => setVarFilter(event.target.value)}
+                  placeholder="搜索变量…"
+                />
+                <div className="mt-2 space-y-2">
+                  {groupedVariables.length === 0 && (
+                    <div className="text-[11px] text-ink-3">暂无变量，可先点“变量字典”新增。</div>
+                  )}
+                  {groupedVariables.map(([group, items]) => (
+                    <div key={group}>
+                      <div className="mb-1 text-[10.5px] font-medium text-ink-3">{group}</div>
+                      <div className="space-y-1">
+                        {items.map((item) => (
+                          <button
+                            key={item.variable_key}
+                            type="button"
+                            onClick={() => insertAtCursor(`{{${item.variable_key}}}`)}
+                            className="w-full rounded-md border border-line px-1.5 py-1 text-left text-[10.5px] text-ink-2 hover:border-accent/50 hover:bg-accent-soft"
+                            title={`${item.description || ''}${item.example ? `\n示例：${item.example}` : ''}`}
+                          >
+                            <div className="truncate font-medium">{item.label || item.variable_key}</div>
+                            <div className="truncate font-mono text-ink-3">{`{{${item.variable_key}}}`}</div>
+                            {item.example && <div className="truncate text-ink-3">{item.example}</div>}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </Dialog>
+
+      <Dialog
+        open={customOpen}
+        onClose={() => setCustomOpen(false)}
+        title="变量字典"
+        description="内置变量 key 只读；自定义变量会作为静态值合并进提示词。"
+        width="max-w-2xl"
+        footer={
+          <Button variant="ghost" onClick={() => setCustomOpen(false)}>
+            关闭
+          </Button>
+        }
+      >
+        <div className="space-y-3">
+          <div className="space-y-2 rounded-lg border border-line p-3">
+            <div className="text-[12px] font-medium text-ink-2">新增自定义变量</div>
+            <div className="grid grid-cols-2 gap-2">
+              <Input
+                value={customForm.key}
+                onChange={(event) => setCustomForm({ ...customForm, key: event.target.value })}
+                placeholder="key，如 company_name"
+              />
+              <Input
+                value={customForm.label}
+                onChange={(event) => setCustomForm({ ...customForm, label: event.target.value })}
+                placeholder="中文名称"
+              />
+              <Input
+                value={customForm.group}
+                onChange={(event) => setCustomForm({ ...customForm, group: event.target.value })}
+                placeholder="分组，如 项目"
+              />
+              <Input
+                value={customForm.value}
+                onChange={(event) => setCustomForm({ ...customForm, value: event.target.value })}
+                placeholder="默认值/静态值"
+              />
+            </div>
+            <Button size="sm" variant="primary" onClick={() => void saveCustomVariable()}>
+              保存自定义变量
+            </Button>
+          </div>
+          <div className="max-h-[360px] space-y-1 overflow-auto">
+            {variables.map((item) => (
+              <div key={item.variable_key} className="flex items-center gap-2 rounded-md border border-line px-2 py-1.5 text-[11px]">
+                <span className="w-24 shrink-0 text-ink-3">{item.group_name}</span>
+                <span className="min-w-0 flex-1 truncate">
+                  <span className="font-medium text-ink-2">{item.label || item.variable_key}</span>
+                  <span className="ml-2 font-mono text-ink-3">{`{{${item.variable_key}}}`}</span>
+                </span>
+                {item.source === 'custom' && (
+                  <button
+                    type="button"
+                    className="shrink-0 text-danger"
+                    onClick={async () => {
+                      try {
+                        await patchApi.deletePromptVariable(item.id);
+                        await loadVariables(edition);
+                      } catch (error) {
+                        toast.error(error instanceof Error ? error.message : '删除失败');
+                      }
+                    }}
+                  >
+                    删除
+                  </button>
+                )}
+              </div>
+            ))}
           </div>
         </div>
       </Dialog>

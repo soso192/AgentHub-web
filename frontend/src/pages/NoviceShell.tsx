@@ -10,6 +10,7 @@ import {
   PackageCheck,
   Search,
   Server,
+  Settings2,
   Sparkles,
 } from 'lucide-react';
 import { hasAuthSession } from '../lib/api';
@@ -22,6 +23,7 @@ import { NewTaskDialog } from '../components/novice/NewTaskDialog';
 import { ProjectEnvTab } from '../components/patches/ProjectEnvTab';
 import { SearchTab } from '../components/patches/SearchTab';
 import { NodeTab } from '../components/patches/NodeTab';
+import { NodePromptsPanel } from '../components/patches/NodePromptsPanel';
 import { PatchDeployTab } from '../components/patches/PatchDeployTab';
 import { Button } from '../components/ui';
 import { useToast } from '../components/ui/toast';
@@ -29,7 +31,7 @@ import { useAppStore } from '../store/app';
 import { useAuthStore } from '../store/auth';
 import { useChatStore } from '../store/chat';
 
-type View = 'chat' | 'runs' | 'patch' | 'env' | 'deploy';
+type View = 'chat' | 'runs' | 'patch' | 'env' | 'deploy' | 'prompts';
 
 const VIEW_TITLES: Record<View, string> = {
   chat: '智能开发',
@@ -37,6 +39,7 @@ const VIEW_TITLES: Record<View, string> = {
   patch: '补丁检索',
   env: '项目环境',
   deploy: '补丁管理',
+  prompts: '提示词设置',
 };
 
 export function NoviceShell({ initialView }: { initialView?: string }) {
@@ -52,7 +55,7 @@ export function NoviceShell({ initialView }: { initialView?: string }) {
   const [newSessionOpen, setNewSessionOpen] = useState(false);
 
   const view = (searchParams.get('view') as View) || (initialView as View) || 'chat';
-  const safeView: View = ['chat', 'runs', 'patch', 'env', 'deploy'].includes(view)
+  const safeView: View = ['chat', 'runs', 'patch', 'env', 'deploy', 'prompts'].includes(view)
     ? view
     : 'chat';
   const loggedIn = Boolean(user) || hasAuthSession();
@@ -137,6 +140,20 @@ export function NoviceShell({ initialView }: { initialView?: string }) {
           setView('deploy');
         },
       },
+      ...(user?.role === 'admin'
+        ? [
+            {
+              key: 'prompts',
+              label: '提示词设置',
+              icon: <Settings2 size={15} />,
+              active: safeView === 'prompts',
+              onClick: () => {
+                if (!loggedIn) return;
+                setView('prompts');
+              },
+            },
+          ]
+        : []),
       {
         key: 'chat',
         label: '智能开发',
@@ -145,7 +162,7 @@ export function NoviceShell({ initialView }: { initialView?: string }) {
         onClick: () => setView('chat'),
       },
     ],
-    [safeView, loggedIn, navigate]
+    [safeView, loggedIn, navigate, user?.role]
   );
 
   return (
@@ -169,7 +186,7 @@ export function NoviceShell({ initialView }: { initialView?: string }) {
             onNewTask={() => setTaskOpen(true)}
           />
         )}
-        {(safeView === 'patch' || safeView === 'env' || safeView === 'deploy') && loggedIn && (
+        {(safeView === 'patch' || safeView === 'env' || safeView === 'deploy' || safeView === 'prompts') && loggedIn && (
           <Button size="sm" icon={<ArrowLeft size={14} />} onClick={() => setView('chat')}>
             返回
           </Button>
@@ -238,6 +255,12 @@ export function NoviceShell({ initialView }: { initialView?: string }) {
       {safeView === 'deploy' && loggedIn && (
         <div className="scroll-area min-h-0 flex-1 p-3">
           <PatchDeployTab />
+        </div>
+      )}
+
+      {safeView === 'prompts' && loggedIn && user?.role === 'admin' && (
+        <div className="scroll-area min-h-0 flex-1 p-3">
+          <NodePromptsPanel />
         </div>
       )}
 

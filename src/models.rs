@@ -25,6 +25,9 @@ pub struct Session {
     /// When true, start_prompt should NOT prepend auto_history on the first user message.
     #[serde(default, skip_serializing_if = "is_false")]
     pub history_already_sent: bool,
+    /// 导入会话的产物目录（打开产物所在位置用）；普通任务仍按 node_run/workflow 推导。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +75,9 @@ pub struct StartPromptRequest {
     /// 仅用于聊天页展示；没有时前端退回显示 content。
     #[serde(default)]
     pub display_content: Option<String>,
+    /// 前端生成的幂等键；网络重试/重复提交时后端只执行一次。
+    #[serde(default)]
+    pub client_request_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

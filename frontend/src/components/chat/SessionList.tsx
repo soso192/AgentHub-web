@@ -9,6 +9,7 @@ import {
   Search,
   SlidersHorizontal,
   Trash2,
+  Upload,
   Wand2,
   X,
 } from 'lucide-react';
@@ -33,6 +34,7 @@ import {
   Spinner,
 } from '../ui';
 import { useToast } from '../ui/toast';
+import { SessionImportDialog } from './SessionImportDialog';
 import { ViewOptionsMenu } from './ViewOptionsMenu';
 import {
   DATE_GROUP_ORDER,
@@ -471,6 +473,7 @@ export function SessionList({
     renameSession,
     deleteSession,
     deleteSessions,
+    refreshSessions,
     loadingSessions,
   } = useChatStore();
 
@@ -494,6 +497,7 @@ export function SessionList({
   const [deleting, setDeleting] = useState<SessionSummary | null>(null);
   const [deletingBusy, setDeletingBusy] = useState(false);
   const [newOpen, setNewOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
 
   const [manageMode, setManageMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -1069,6 +1073,10 @@ export function SessionList({
             )}
           </span>
 
+          <IconButton label="导入会话" onClick={() => setImportOpen(true)} className="h-8 w-8">
+            <Upload size={15} />
+          </IconButton>
+
           <IconButton
             label={manageMode ? '退出批量管理' : '批量管理'}
             active={manageMode}
@@ -1347,6 +1355,17 @@ export function SessionList({
             : ''
         }
         confirmText="移除"
+      />
+
+      <SessionImportDialog
+        open={importOpen}
+        onClose={() => setImportOpen(false)}
+        onImported={(id) => {
+          void refreshSessions().then(() => {
+            selectSession(id);
+            onSessionSelect?.(id);
+          });
+        }}
       />
     </div>
   );

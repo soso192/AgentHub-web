@@ -2,7 +2,7 @@ use actix_web::{web, App, HttpServer};
 // 实施版不装 CORS 中间件（见 HttpServer::new 里的说明），该 crate 只在开发版用到
 #[cfg(not(feature = "implCon"))]
 use actix_cors::Cors;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use tokio::sync::{broadcast, watch, Mutex};
 
 mod ai;
@@ -46,6 +46,8 @@ pub struct LocalExecution {
 
 pub struct AppState {
     pub registry: RwLock<AssistantRegistry>,
+    /// Claude Code 运行时探测缓存（环境检查页、运行时 API 与实际会话共享）。
+    pub claude_runtime: Arc<ai::claude_runtime::ClaudeRuntimeCache>,
     pub sessions: RwLock<std::collections::HashMap<String, models::Session>>,
     pub events_tx: RwLock<std::collections::HashMap<String, broadcast::Sender<String>>>,
     /// Running child process IDs for abort support (session_id → pid)
@@ -56,9 +58,17 @@ pub struct AppState {
     pub streaming_state: RwLock<std::collections::HashMap<String, StreamingState>>,
     /// Local workflow executions keyed by the caller-provided idempotency key.
     pub local_executions: Mutex<std::collections::HashMap<String, LocalExecution>>,
+    /// Claude 并发槽位；None 表示不限制。
+    /// 常驻进程模式默认不限制；低内存机器可用 CCWEB_MAX_CONCURRENT_CLAUDE 设置上限。
+    pub claude_slots: Option<Arc<tokio::sync::Semaphore>>,
     /// 智能开发节点的本机运行清单（`~/.cc-web-dev/node_runs.json`）。
     /// 存的是前端定义的 run 对象，cc-web 不解释其字段（见 api/node_runs.rs）。
     pub node_runs: RwLock<serde_json::Map<String, serde_json::Value>>,
+    /// 代码审查节点的本机运行记录（`~/.cc-web-dev/code_reviews.json`）。
+    /// 与 node_runs 一样，整体以 JSON 对象保存；导出 Excel 时读取固定字段。
+    /// 实施版不包含代码审查，字段保留为空 Map（避免 AppState 按 feature 分叉）。
+    #[cfg_attr(feature = "implCon", allow(dead_code))]
+    pub code_reviews: RwLock<serde_json::Map<String, serde_json::Value>>,
     /// 补丁适配的后台执行状态（`~/.cc-web-dev/adapt_runs.json`，见 api/adapt_bg.rs）。
     pub adapt_runs: RwLock<std::collections::HashMap<String, api::adapt_bg::AdaptRun>>,
     /// 本地补丁部署：批次/备份/表单配置（`~/.cc-web-dev/patch_deploy/`）。
@@ -242,6 +252,12 @@ fn get_node_runs_file_path() -> std::path::PathBuf {
     cc_web_dir().join("node_runs.json")
 }
 
+/// Get the path to the code review data file（代码审查节点的本机运行记录）
+#[cfg(not(feature = "implCon"))]
+fn get_code_reviews_file_path() -> std::path::PathBuf {
+    cc_web_dir().join("code_reviews.json")
+}
+
 /// Load sessions from disk
 fn load_sessions_from_disk() -> std::collections::HashMap<String, models::Session> {
     let path = get_sessions_file_path();
@@ -332,6 +348,55 @@ pub fn save_node_runs_to_disk_async(data: &AppState) {
     });
 }
 
+// ── 代码审查节点的本机运行记录（与 node_runs.json 同一套机制） ──
+// 实施版不包含代码审查，整块只在开发版编译。
+#[cfg(not(feature = "implCon"))]
+fn load_code_reviews_from_disk() -> serde_json::Map<String, serde_json::Value> {
+    let path = get_code_reviews_file_path();
+    match std::fs::read_to_string(&path) {
+        Ok(content) => match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+            &content,
+        ) {
+            Ok(runs) => {
+                log::info!(
+                    "📂 Loaded {} code review run(s) from {}",
+                    runs.len(),
+                    path.display()
+                );
+                runs
+            }
+            Err(e) => {
+                log::error!("⚠️ Failed to parse code reviews file: {}", e);
+                serde_json::Map::new()
+            }
+        },
+        Err(_) => serde_json::Map::new(),
+    }
+}
+
+#[cfg(not(feature = "implCon"))]
+pub fn save_code_reviews_to_disk(runs: &serde_json::Map<String, serde_json::Value>) {
+    let path = get_code_reviews_file_path();
+    match serde_json::to_string_pretty(runs) {
+        Ok(content) => {
+            if let Err(e) = std::fs::write(&path, content) {
+                log::error!("Failed to save code reviews: {}", e);
+            }
+        }
+        Err(e) => {
+            log::error!("Failed to serialize code reviews: {}", e);
+        }
+    }
+}
+
+#[cfg(not(feature = "implCon"))]
+pub fn save_code_reviews_to_disk_async(data: &AppState) {
+    let runs_snapshot = data.code_reviews.read().unwrap().clone();
+    tokio::task::spawn_blocking(move || {
+        save_code_reviews_to_disk(&runs_snapshot);
+    });
+}
+
 // ── 自动打开浏览器（双击 cc-web.exe / start.bat 启动后直达 Web 界面） ──
 /// 监听地址与本地访问地址（编译期内嵌写死，按版本区分）
 /// 实施版 2026-11-09 起改为 0.0.0.0（允许局域网访问）；CORS 仍是关闭的，
@@ -416,6 +481,9 @@ async fn main() -> std::io::Result<()> {
     //   RUST_LOG=cc_web::ai::pi=trace    (Pi Agent 最详细)
     logging::init();
 
+    // 清理上一轮 cc-web 遗留的 Claude 子进程，避免重启后新旧进程叠加。
+    ai::child_cleanup::cleanup_orphan_claude();
+
     // ── 启动横幅（直接输出到控制台）──
     // 带上版本号与构建时间：一眼看出正在跑的是哪一版、哪次编译出来的
     // （版本号来自 Cargo.toml，发版前要改它；构建时间是 build.rs 注入的）
@@ -437,8 +505,11 @@ async fn main() -> std::io::Result<()> {
     // Initialize AI assistant registry
     let mut registry = AssistantRegistry::new();
 
+    // Claude Code 运行时探测：启动时解析一次，环境检查页与执行侧共享同一份缓存。
+    let claude_runtime = Arc::new(ai::claude_runtime::ClaudeRuntimeCache::new());
+
     // Register Claude Code assistant
-    let claude = ClaudeAssistant::new();
+    let claude = ClaudeAssistant::with_runtime_cache(Arc::clone(&claude_runtime));
     // 模型显示：settings.json 没配 model 时显示「默认（settings.json）」，而不是 unknown——
     // 那种情况下 cc-web 不传 --model，claude 自己按它的配置选模型
     println!(
@@ -502,6 +573,18 @@ async fn main() -> std::io::Result<()> {
         println!("   📂 {} node run(s) restored", saved_node_runs.len());
     }
 
+    // Load persisted code review runs（代码审查节点的本机运行记录）
+    #[cfg(not(feature = "implCon"))]
+    let saved_code_reviews = {
+        let runs = load_code_reviews_from_disk();
+        if !runs.is_empty() {
+            println!("   📂 {} code review(s) restored", runs.len());
+        }
+        runs
+    };
+    #[cfg(feature = "implCon")]
+    let saved_code_reviews = serde_json::Map::new();
+
     // 本地补丁部署：数据目录独立于会话数据，支持批次备份和回滚。
     let patch_deploy = api::patch_deploy::PatchDeployState::new(cc_web_dir().join("patch_deploy"))
         .expect("初始化补丁部署数据目录失败");
@@ -514,21 +597,39 @@ async fn main() -> std::io::Result<()> {
         );
     }
 
+    // 常驻进程模式下默认不限制；低内存机器可显式设置上限。
+    let claude_concurrency = std::env::var("CCWEB_MAX_CONCURRENT_CLAUDE")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0);
+    if let Some(limit) = claude_concurrency {
+        println!("   🧵 Claude concurrency limit: {}", limit);
+    }
+
     let data = web::Data::new(AppState {
         registry: RwLock::new(registry),
+        claude_runtime,
         sessions: RwLock::new(saved_sessions),
         events_tx: RwLock::new(std::collections::HashMap::new()),
         running_pids: RwLock::new(std::collections::HashMap::new()),
         streaming_sessions: RwLock::new(std::collections::HashSet::new()),
         streaming_state: RwLock::new(std::collections::HashMap::new()),
         local_executions: Mutex::new(std::collections::HashMap::new()),
+        claude_slots: claude_concurrency.map(|limit| Arc::new(tokio::sync::Semaphore::new(limit))),
         node_runs: RwLock::new(saved_node_runs),
+        code_reviews: RwLock::new(saved_code_reviews),
         adapt_runs: RwLock::new(std::collections::HashMap::new()),
         patch_deploy,
     });
 
     // 恢复补丁适配记录（重启后"执行中"的会标为失败——后台线程随进程消亡）
     api::adapt_bg::load_adapt_runs(&data);
+
+    // prompt outbox：上次进程留下的未完成提交无法继续执行，明确标记失败，避免 UI 永远“提交中”。
+    let recovered_prompts = api::prompt_outbox::recover();
+    if recovered_prompts > 0 {
+        println!("   ↩️  {} incomplete prompt submission(s) marked failed", recovered_prompts);
+    }
 
     let patch_servers = api::patch_config::patch_search_servers();
     if patch_servers.is_empty() {
@@ -586,6 +687,15 @@ async fn main() -> std::io::Result<()> {
                 "/api/sessions/{id}/name",
                 web::patch().to(api::sessions::rename_session),
             )
+            // 会话导出/导入（本机文件包，不经过 patch_search）
+            .route(
+                "/api/sessions/{id}/export",
+                web::get().to(api::session_package::export_session),
+            )
+            .route(
+                "/api/sessions/import",
+                web::post().to(api::session_package::import_session),
+            )
             // 聊天框发送的图片/文件（保存到会话工作目录，AI 用 Read 查看；两版共用）
             .route(
                 "/api/chat/attachment",
@@ -607,6 +717,12 @@ async fn main() -> std::io::Result<()> {
             .route("/api/agent/{id}", web::post().to(api::agent::send_command))
             .route("/api/agent/{id}", web::get().to(api::agent::get_state))
             .route("/api/agent/{id}/events", web::get().to(api::agent::events))
+            // 页面级全局 SSE：一个标签页一条连接，多个会话按 session_id 分发
+            .route("/api/events", web::get().to(api::events::events))
+            .route(
+                "/api/events/subscriptions",
+                web::post().to(api::events::subscriptions),
+            )
             // 只读：按 claude 会话 id 读本机 ~/.claude/projects 下的记录（聊天页的"只读回放"用）
             .route(
                 "/api/claude-sessions/{sid}",
@@ -686,6 +802,59 @@ async fn main() -> std::io::Result<()> {
             .route("/api/recorder/status", web::get().to(recorder::status))
             .route("/api/recorder/close", web::post().to(recorder::close));
 
+        // ── 开发版专属路由：代码审查（实施版不注册）──
+        // 审查本身跑在普通聊天会话里，会话接口仍走 /api/agent 和 /api/sessions。
+        #[cfg(not(feature = "implCon"))]
+        let app = app
+            .route(
+                "/api/code-review/runs",
+                web::get().to(api::code_review::list_runs),
+            )
+            .route(
+                "/api/code-review/runs/{id}",
+                web::get().to(api::code_review::get_run),
+            )
+            .route(
+                "/api/code-review/runs/{id}",
+                web::put().to(api::code_review::put_run),
+            )
+            .route(
+                "/api/code-review/runs/{id}",
+                web::delete().to(api::code_review::delete_run),
+            )
+            .route(
+                "/api/code-review/runs/{id}/finalize",
+                web::post().to(api::code_review::finalize),
+            )
+            .route(
+                "/api/code-review/runs/{id}/cancel",
+                web::post().to(api::code_review::cancel),
+            )
+            .route(
+                "/api/code-review/runs/{id}/session",
+                web::get().to(api::code_review::get_session),
+            )
+            .route(
+                "/api/code-review/runs/{id}/report.xlsx",
+                web::get().to(api::code_review::report_xlsx),
+            )
+            .route(
+                "/api/code-review/preview",
+                web::post().to(api::code_review::preview),
+            )
+            .route(
+                "/api/code-review/git/commits",
+                web::get().to(api::code_review::git_commits),
+            )
+            .route(
+                "/api/code-review/git/tags",
+                web::get().to(api::code_review::git_tags),
+            )
+            .route(
+                "/api/code-review/scope",
+                web::post().to(api::code_review::scope),
+            );
+
         // ── 更多共享路由 ──
         app.route("/api/files/{path:.*}", web::get().to(api::files::read_file))
             // 智能开发节点的本机运行清单（见 api/node_runs.rs）
@@ -714,6 +883,15 @@ async fn main() -> std::io::Result<()> {
             )
             // 环境自检（实施版环境检查页；开发版也可调）
             .route("/api/env-check", web::get().to(api::env_check::env_check))
+            // Claude Code 运行时诊断（统一解析器）
+            .route(
+                "/api/claude/runtime",
+                web::get().to(api::models::get_claude_runtime),
+            )
+            .route(
+                "/api/claude/runtime/refresh",
+                web::post().to(api::models::refresh_claude_runtime),
+            )
             // 调试 API：返回所有会话的实时状态快照
             .route("/api/debug/state", web::get().to(debug_state))
             // 本地补丁部署（开发版/实施版共用；接口内部有同源/可选本机限制）
@@ -848,6 +1026,8 @@ mod patch_deploy_routes_test {
     fn test_state_at(dir: std::path::PathBuf) -> AppState {
         AppState {
             registry: RwLock::new(AssistantRegistry::new()),
+            claude_runtime: Arc::new(ai::claude_runtime::ClaudeRuntimeCache::new()),
+            claude_slots: None,
             sessions: RwLock::new(std::collections::HashMap::new()),
             events_tx: RwLock::new(std::collections::HashMap::new()),
             running_pids: RwLock::new(std::collections::HashMap::new()),
@@ -855,6 +1035,7 @@ mod patch_deploy_routes_test {
             streaming_state: RwLock::new(std::collections::HashMap::new()),
             local_executions: Mutex::new(std::collections::HashMap::new()),
             node_runs: RwLock::new(serde_json::Map::new()),
+            code_reviews: RwLock::new(serde_json::Map::new()),
             adapt_runs: RwLock::new(std::collections::HashMap::new()),
             patch_deploy: api::patch_deploy::PatchDeployState::new(dir).unwrap(),
         }

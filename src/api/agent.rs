@@ -355,6 +355,7 @@ pub async fn new_session(
         name: None,
         agent_session_id: req.resume_session_id.clone(),
         history_already_sent: false,
+        artifact_dir: None,
     };
 
     data.sessions.write().unwrap().insert(session_id.clone(), session);
@@ -392,8 +393,45 @@ pub async fn start_prompt(
         }
     };
 
-    log::info!("[start_prompt] session={}, assistant={}, model={}, agent_session_id={:?}",
-        session_id, assistant_name, model, existing_agent_session_id);
+    log::info!(
+        "[start_prompt] session={}, assistant={}, model={}, agent_session_id={:?}, cwd={}, message_chars={}",
+        session_id,
+        assistant_name,
+        model,
+        existing_agent_session_id,
+        cwd,
+        req.message.chars().count()
+    );
+
+    let client_request_id = req
+        .client_request_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if let Some(request_id) = &client_request_id {
+        match crate::api::prompt_outbox::begin(
+            request_id,
+            &session_id,
+            &req.message,
+            req.display_content.as_deref(),
+        ) {
+            crate::api::prompt_outbox::Begin::Duplicate(item) => {
+                log::info!("[prompt] duplicate request_id={} session={}", request_id, session_id);
+                return HttpResponse::Ok().json(serde_json::json!({
+                    "success": true,
+                    "accepted": true,
+                    "duplicate": true,
+                    "sessionId": item.session_id,
+                    "prompt_id": item.prompt_id,
+                    "status": item.status,
+                }));
+            }
+            crate::api::prompt_outbox::Begin::New(prompt_id) => {
+                log::info!("[prompt] accepted session={} prompt_id={} request_id={}", session_id, prompt_id, request_id);
+            }
+        }
+    }
 
     // 并发守卫：同一个会话已有一次流式输出在跑时，直接拒绝，不 spawn、也不写入用户消息。
     //
@@ -412,6 +450,7 @@ pub async fn start_prompt(
             "error": "该会话正在执行中，请等待本次执行结束或先中断"
         }));
     }
+    crate::api::event_store::set_running(&session_id);
 
     // Store user message
     let user_message = Message {
@@ -433,6 +472,7 @@ pub async fn start_prompt(
     }
 
     save_async(&data);
+    crate::api::prompt_outbox::mark(client_request_id.as_deref(), "submitting", None);
 
     // Get or create the broadcast sender for this session
     let tx: Option<broadcast::Sender<String>> = {
@@ -515,6 +555,7 @@ pub async fn start_prompt(
     let session_id_for_save = session_id.clone();
     let session_id_for_cleanup = session_id.clone();
     let data_clone2 = data.clone();
+    let client_request_id_for_task = client_request_id.clone();
 
     // Get assistant handle from registry, then release registry lock immediately.
     // The handle is an Arc<RwLock<>> so we can lock the assistant independently.
@@ -528,6 +569,52 @@ pub async fn start_prompt(
 
     log::debug!("[start_prompt] spawning streaming task for session={}", session_id);
     tokio::spawn(async move {
+        // 并发 Claude 槽位：Windows 默认 4。槽位满时不立刻 spawn，
+        // 先排队；否则多个 Claude + MCP 子进程会直接耗尽页面文件。
+        let _claude_slot = if let Some(semaphore) = data_clone2.claude_slots.clone() {
+            match semaphore.clone().try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    let queued_at = std::time::Instant::now();
+                    log::info!(
+                        "[claude] session={} waiting for a free concurrency slot",
+                        session_id_for_save
+                    );
+                    crate::api::event_store::publish(
+                        &session_id_for_save,
+                        tx.as_ref(),
+                        serde_json::json!({
+                            "type": "queued",
+                            "message": "并发会话已满，正在排队等待空闲槽位…"
+                        }),
+                    );
+                    let permit = semaphore.acquire_owned().await.ok();
+                    log::info!(
+                        "[claude] session={} acquired concurrency slot after {}ms",
+                        session_id_for_save,
+                        queued_at.elapsed().as_millis()
+                    );
+                    // 排队期间被用户中止：不要再启动 Claude。
+                    if !data_clone2
+                        .streaming_sessions
+                        .read()
+                        .unwrap()
+                        .contains(&session_id_for_save)
+                    {
+                        crate::api::event_store::publish(
+                            &session_id_for_save,
+                            tx.as_ref(),
+                            serde_json::json!({"type": "stream_end"}),
+                        );
+                        return;
+                    }
+                    permit
+                }
+            }
+        } else {
+            None
+        };
+
         let handle = match assistant_handle {
             Some(h) => h,
             None => {
@@ -536,14 +623,23 @@ pub async fn start_prompt(
                 data_clone2.streaming_sessions.write().unwrap().remove(&session_id_for_save);
                 data_clone2.streaming_state.write().unwrap().remove(&session_id_for_save);
                 data_clone2.running_pids.write().unwrap().remove(&session_id_for_cleanup);
-                crate::ai::streaming::send_event(
+                crate::api::event_store::publish(
+                    &session_id_for_save,
                     tx.as_ref(),
                     serde_json::json!({"type": "stream_end"}),
                 );
+                crate::api::event_store::set_status(&session_id_for_save, "failed", Some("assistant not found".to_string()));
+                crate::api::prompt_outbox::mark(client_request_id_for_task.as_deref(), "failed", Some("assistant not found".to_string()));
                 return;
             }
         };
 
+        log::info!(
+            "[start_prompt] launching Claude: session={}, prompt_chars={}, resume={:?}",
+            session_id_clone,
+            message.chars().count(),
+            existing_agent_session_id
+        );
         log::debug!("[start_prompt] calling spawn_blocking for stream_session");
         // Clone data for PID callback
         let data_for_pid = data_clone2.clone();
@@ -587,15 +683,22 @@ pub async fn start_prompt(
 
         // 进程真正退出后才发终态：前端/落盘器都以 stream_end 作为本轮结束，
         // 不再把中途的 result 当成整个运行结束。
-        crate::ai::streaming::send_event(
+        crate::api::event_store::publish(
+            &session_id_for_save,
             tx_for_end.as_ref(),
             serde_json::json!({"type": "stream_end"}),
+        );
+        log::info!(
+            "[start_prompt] stream_end published: session={}, result={:?}",
+            session_id_for_save,
+            result.as_ref().map(|item| (item.agent_session_id.clone(), item.pid, item.result_sent))
         );
 
         match result {
             Ok(stream_result) => {
                 log::info!("[start_prompt] stream_session completed, agent_session_id={:?}, pid={:?}, result_sent={}",
                     stream_result.agent_session_id, stream_result.pid, stream_result.result_sent);
+                crate::api::prompt_outbox::mark(client_request_id_for_task.as_deref(), "completed", None);
 
                 // Remove streaming status IMMEDIATELY after stream_session returns.
                 // If result was already sent, the frontend is already done, so clean up immediately.
@@ -616,6 +719,8 @@ pub async fn start_prompt(
             }
             Err(e) => {
                 log::error!("[start_prompt] Streaming task error: {}", e);
+                crate::api::event_store::set_status(&session_id_for_save, "failed", Some(e.to_string()));
+                crate::api::prompt_outbox::mark(client_request_id_for_task.as_deref(), "failed", Some(e.to_string()));
                 // Clean up streaming status even on error
                 data_clone2.streaming_sessions.write().unwrap().remove(&session_id_for_save);
                 data_clone2.streaming_state.write().unwrap().remove(&session_id_for_save);
@@ -943,6 +1048,7 @@ pub async fn switch_assistant(
 
     // Mark this session as actively streaming
     data.streaming_sessions.write().unwrap().insert(session_id.clone());
+    crate::api::event_store::set_running(&session_id);
 
     // Spawn the streaming task — this runs in the background while
     // the HTTP response is returned to the frontend immediately.
@@ -953,10 +1059,12 @@ pub async fn switch_assistant(
                 // 早退必须清掉上面已置位的 streaming 标记，否则该会话永久卡在「执行中」
                 data_clone.streaming_sessions.write().unwrap().remove(&session_id_for_save);
                 data_clone.streaming_state.write().unwrap().remove(&session_id_for_save);
-                crate::ai::streaming::send_event(
+                crate::api::event_store::publish(
+                    &session_id_for_save,
                     Some(&tx),
                     serde_json::json!({"type": "stream_end"}),
                 );
+                crate::api::event_store::set_status(&session_id_for_save, "failed", Some("assistant not found".to_string()));
                 return;
             }
         };
@@ -994,7 +1102,8 @@ pub async fn switch_assistant(
         }).await;
 
         // 进程退出后才发终态，前端以 stream_end 作为本轮结束。
-        crate::ai::streaming::send_event(
+        crate::api::event_store::publish(
+            &session_id_for_save,
             Some(&tx_for_end),
             serde_json::json!({"type": "stream_end"}),
         );
@@ -1086,6 +1195,8 @@ pub async fn abort_session(
         data.events_tx.write().unwrap().remove(&session_id);
         data.streaming_sessions.write().unwrap().remove(&session_id);
         data.streaming_state.write().unwrap().remove(&session_id);
+        crate::api::event_store::set_status(&session_id, "aborted", None);
+        crate::api::prompt_outbox::mark_session(&session_id, "failed", Some("已中止".to_string()));
 
         HttpResponse::Ok().json(serde_json::json!({
             "success": true,
@@ -1249,16 +1360,25 @@ pub async fn get_state(
 
     if let Some(session) = sessions.get(&session_id) {
         let is_streaming = data.streaming_sessions.read().unwrap().contains(&session_id);
+        let mut state = serde_json::json!({
+            "sessionId": session.id,
+            "assistant": session.assistant,
+            "model": session.model,
+            "messageCount": session.messages.len(),
+            "cwd": session.cwd,
+            "isStreaming": is_streaming
+        });
+        if let (Some(object), serde_json::Value::Object(extra)) = (
+            state.as_object_mut(),
+            crate::api::event_store::status_json(&session_id),
+        ) {
+            for (key, value) in extra {
+                object.insert(key, value);
+            }
+        }
         HttpResponse::Ok().json(serde_json::json!({
             "running": true,
-            "state": {
-                "sessionId": session.id,
-                "assistant": session.assistant,
-                "model": session.model,
-                "messageCount": session.messages.len(),
-                "cwd": session.cwd,
-                "isStreaming": is_streaming
-            }
+            "state": state
         }))
     } else {
         HttpResponse::Ok().json(serde_json::json!({
@@ -1267,10 +1387,16 @@ pub async fn get_state(
     }
 }
 
+#[derive(Deserialize)]
+pub struct EventsQuery {
+    pub after: Option<u64>,
+}
+
 pub async fn events(
     data: web::Data<AppState>,
     path: web::Path<String>,
-    _req: HttpRequest,
+    req: HttpRequest,
+    query: web::Query<EventsQuery>,
 ) -> HttpResponse {
     let session_id = path.into_inner();
     log::debug!("[sse] events endpoint called for session={}", session_id);
@@ -1283,25 +1409,37 @@ pub async fn events(
         }));
     }
 
-    // Check if session is currently streaming
-    let is_streaming = data.streaming_sessions.read().unwrap().contains(&session_id);
-    log::debug!("[sse] session={} is_streaming={}", session_id, is_streaming);
+    let after = req
+        .headers()
+        .get("Last-Event-ID")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .or(query.after)
+        .unwrap_or(0);
 
+    // 先订阅，再读历史，避免两者之间产生缺口。
     let mut rx = {
         let channels = data.events_tx.read().unwrap();
         match channels.get(&session_id) {
-            Some(tx) => {
-                log::debug!("[sse] found existing channel for session={}, receivers={}", session_id, tx.receiver_count());
-                tx.subscribe()
-            }
+            Some(tx) => tx.subscribe(),
             None => {
-                log::debug!("[sse] no channel found for session={}, creating new one", session_id);
                 drop(channels);
                 let (tx, _) = broadcast::channel::<String>(1024);
                 let rx = tx.subscribe();
                 data.events_tx.write().unwrap().insert(session_id.clone(), tx);
                 rx
             }
+        }
+    };
+
+    let replay = match crate::api::event_store::read_after(&session_id, after) {
+        Ok(events) => events,
+        Err(_) => {
+            return HttpResponse::Gone().json(serde_json::json!({
+                "error": "need_full_reload",
+                "need_full_reload": true,
+                "lastSeq": crate::api::event_store::last_seq(&session_id),
+            }))
         }
     };
 
@@ -1314,26 +1452,60 @@ pub async fn events(
             serde_json::json!({"type": "connected", "sessionId": session_id_clone})
         )));
 
-        let mut heartbeat_interval = tokio::time::interval(std::time::Duration::from_secs(15));
-        heartbeat_interval.tick().await; // Skip first immediate tick
-        let mut event_count = 0;
+        let mut last_sent = after;
+        for event in replay {
+            let seq = serde_json::from_str::<serde_json::Value>(&event)
+                .ok()
+                .and_then(|value| value.get("seq").and_then(|v| v.as_u64()));
+            if let Some(seq) = seq {
+                if seq <= last_sent {
+                    continue;
+                }
+                last_sent = seq;
+                yield Ok::<_, actix_web::Error>(actix_web::web::Bytes::from(format!(
+                    "id: {}\ndata: {}\n\n",
+                    seq, event
+                )));
+            } else {
+                yield Ok::<_, actix_web::Error>(actix_web::web::Bytes::from(format!(
+                    "data: {}\n\n",
+                    event
+                )));
+            }
+        }
 
+        let mut heartbeat_interval = tokio::time::interval(std::time::Duration::from_secs(15));
+        heartbeat_interval.tick().await;
         loop {
             tokio::select! {
                 msg = rx.recv() => {
                     match msg {
                         Ok(msg) => {
-                            event_count += 1;
-                            let event_type = serde_json::from_str::<serde_json::Value>(&msg)
+                            let seq = serde_json::from_str::<serde_json::Value>(&msg)
                                 .ok()
-                                .and_then(|v| v.get("type").and_then(|t| t.as_str().map(String::from)))
-                                .unwrap_or_else(|| "unknown".to_string());
-                            log::trace!("[sse] sending event #{} for session={}, type={}", event_count, session_id_clone, event_type);
-                            yield Ok::<_, actix_web::Error>(actix_web::web::Bytes::from(format!("data: {}\n\n", msg)));
+                                .and_then(|value| value.get("seq").and_then(|v| v.as_u64()));
+                            if let Some(seq) = seq {
+                                if seq <= last_sent {
+                                    continue;
+                                }
+                                last_sent = seq;
+                                yield Ok::<_, actix_web::Error>(actix_web::web::Bytes::from(format!(
+                                    "id: {}\ndata: {}\n\n",
+                                    seq, msg
+                                )));
+                            } else {
+                                yield Ok::<_, actix_web::Error>(actix_web::web::Bytes::from(format!(
+                                    "data: {}\n\n",
+                                    msg
+                                )));
+                            }
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             log::warn!("[sse] lagged: dropped {} events for session={}", n, session_id_clone);
-                            continue;
+                            // 丢弃的事件已在 event_logs 中；通知前端按 seq 重新同步。
+                            yield Ok::<_, actix_web::Error>(actix_web::web::Bytes::from(
+                                "event: resync\ndata: {}\n\n".to_string()
+                            ));
                         }
                         Err(broadcast::error::RecvError::Closed) => {
                             log::info!("[sse] channel closed for session={}", session_id_clone);
@@ -1342,7 +1514,6 @@ pub async fn events(
                     }
                 }
                 _ = heartbeat_interval.tick() => {
-                    // Send heartbeat to keep connection alive and detect disconnects
                     yield Ok::<_, actix_web::Error>(actix_web::web::Bytes::from(format!(
                         "data: {}\n\n",
                         serde_json::json!({"type": "heartbeat", "sessionId": session_id_for_heartbeat})
@@ -1356,5 +1527,6 @@ pub async fn events(
         .insert_header(("Content-Type", "text/event-stream"))
         .insert_header(("Cache-Control", "no-cache"))
         .insert_header(("Connection", "keep-alive"))
+        .insert_header(("X-Accel-Buffering", "no"))
         .streaming(stream)
 }

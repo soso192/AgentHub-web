@@ -14,6 +14,73 @@ function text(value: unknown): string {
   return value == null ? '' : String(value);
 }
 
+/** 条件块布尔值：兼容 是/否、true/false、1/0、on/off。 */
+function conditionTruthy(value: unknown): boolean {
+  const textValue = text(value).trim().toLowerCase();
+  if (!textValue) return false;
+  return !['0', 'false', 'no', 'off', '否', '不', '关闭', '不需要'].includes(textValue);
+}
+
+/**
+ * 渲染 `{{#if key}}...{{else}}...{{/if}}` 条件块（支持嵌套）。
+ * 条件变量缺失按 false 处理；旧模板不含条件块时原样返回。
+ */
+export function renderConditionalBlocks(
+  template: string,
+  variables: Record<string, unknown>
+): string {
+  const token = /\{\{#if\s+([A-Za-z_][\w]*)\}\}|\{\{else\}\}|\{\{\/if\}\}/g;
+  let index = 0;
+
+  const render = (stopAtElse: boolean): { text: string; hitElse: boolean } => {
+    let out = '';
+    while (index < template.length) {
+      token.lastIndex = index;
+      const match = token.exec(template);
+      if (!match) {
+        out += template.slice(index);
+        index = template.length;
+        break;
+      }
+      out += template.slice(index, match.index);
+      index = token.lastIndex;
+
+      if (match[1]) {
+        const thenPart = render(true);
+        let elsePart = '';
+        if (thenPart.hitElse) {
+          elsePart = render(false).text;
+        }
+        out += conditionTruthy(variables[match[1]]) ? thenPart.text : elsePart;
+      } else if (match[0] === '{{else}}') {
+        if (stopAtElse) return { text: out, hitElse: true };
+        // 没有对应 if 的 else：当普通文本保留，避免吞内容。
+        out += '{{else}}';
+      } else {
+        return { text: out, hitElse: false };
+      }
+    }
+    return { text: out, hitElse: false };
+  };
+
+  return render(false).text;
+}
+
+function jdkSourceText(source: string): string {
+  switch (source) {
+    case 'project_env':
+      return '项目环境';
+    case 'runtime':
+      return '实施版内置运行时';
+    case 'JAVA_HOME':
+      return '系统 JAVA_HOME';
+    case 'home_jdk':
+      return 'package_path 下自动发现';
+    default:
+      return source || '未登记';
+  }
+}
+
 function skillLocation(env: EnvSnapshot): string {
   const dir = text(env.local_skill_path).trim().replace(/[\\/]+$/, '');
   if (dir) {
@@ -132,7 +199,19 @@ function envLineSpecs(env: EnvSnapshot): EnvLineSpec[] {
     (v) => `补丁输出根目录（环境变量）：${v}`,
     /(^|\n)\s*补丁输出根目录（环境变量）[：:]/
   );
-  add(env.local_jdk_path, (v) => `本地 JDK：${v}`, /(^|\n)\s*(本地\s*)?JDK[：:]/i);
+  add(
+    env.local_jdk_path,
+    (v) => {
+      const source = text(env.local_jdk_source).trim();
+      const version = text(env.local_jdk_version).trim();
+      const suffix =
+        source || version
+          ? `（来源：${jdkSourceText(source)}，版本：${version || '未登记'}）`
+          : '';
+      return `本地 JDK：${v}${suffix}`;
+    },
+    /(^|\n)\s*(本地\s*)?JDK[：:]/i
+  );
   add(
     env.code_directory,
     (v) => `客开代码目录：${v}`,

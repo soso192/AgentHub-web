@@ -35,6 +35,7 @@ import { AdaptTab } from '../components/patches/AdaptTab';
 import { NodeTab } from '../components/patches/NodeTab';
 import { FbipGraphTab } from '../components/patches/FbipGraphTab';
 import { PatchDeployTab } from '../components/patches/PatchDeployTab';
+import { CodeReviewTab } from '../components/patches/CodeReviewTab';
 import type { PatchRow } from '../lib/types';
 import {
   buildDevTabs,
@@ -386,6 +387,7 @@ export function PatchCenterPage() {
           <AdaptTab preset={adaptPreset} onPresetConsumed={() => setAdaptPreset(null)} />
         )}
         {activeTab?.key === 'smart' && <SmartTab />}
+        {activeTab?.key === 'review' && <CodeReviewTab />}
         {activeTab?.key === 'codesearch' && <CodeSearchTab url={codeSearchUrl || ''} />}
         {activeTab?.key === 'fbipgraph' && <FbipGraphTab url={fbipGraphUrl} />}
         {activeTab?.key === 'patchdeploy' && <PatchDeployTab />}

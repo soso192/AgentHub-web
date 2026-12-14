@@ -52,8 +52,8 @@ AI（Claude Code）在每台开发机上干活，服务器只做补丁库、字�
   | sessions.json | 聊天会话与消息 | 无 |
   | node_runs.json | 智能开发运行清单（cc-web 不解释字段） | problem_run |
   | adapt_runs.json | 补丁适配运行 | patch_adapt_run/item |
-  另有 mcp-servers.resolved.json（解析后的 MCP 配置）、logs/（按天轮转）
-- **claude 的调用方式**：每条消息起一个 `claude --print --output-format stream-json --verbose --permission-mode bypassPermissions --model <m> [--resume <sid>] --mcp-config <resolved.json>` 进程；事件经 broadcast channel 分给 SSE（前端实时）、event saver（落盘会话）两路
+  另有 logs/（按天轮转）。MCP 配置不再生成本地 resolved 文件，由桌面壳启动时注册到 Claude Code 全局配置 `~/.claude.json` 的 `mcpServers`。
+- **claude 的调用方式**：每条消息起一个 `claude --print --output-format stream-json --verbose --permission-mode bypassPermissions --model <m> [--resume <sid>]` 进程（不再传 `--mcp-config`）；事件经 broadcast channel 分给 SSE（前端实时）、event saver（落盘会话）两路
 - `--resume` 与 **cwd 强绑定**：换目录就 `No conversation found`。所以智能开发两阶段、适配多补丁共用会话都靠"同一 cwd + 同一会话 id"
 
 ### 2.2 地址与凭据体系（改地址前必看）
@@ -238,7 +238,7 @@ copy /Y target\release\cc-web.exe D:\project\cc-web-dist\cc-web.exe
 2. 装 skill 到用户级 `~/.claude/skills/`：`java-compiler-mcp`（必装）、`diff-report`（建议）
 3. 配模型凭证：`claude-settings.example.json → ~/.claude/settings.json` 填网关与 token
    （不配则模型下拉为空、发消息失败）
-4. **双击 `start.bat` 启动**（别直接双击 exe——它设置 `CC_WEB_MCP_CONFIG`，直开会导致 MCP 静默不加载）
+4. **双击 `start.bat` 或运行 `cc-web.exe` 启动**。MCP 由桌面壳启动时注册到 `~/.claude.json`；直接运行 exe 不会自动注册，需要时手工合并 `mcp-servers.json`
 5. 登录后到「项目环境」页签登记本机环境（客开目录/home/JDK/skill 库）
 
 ### 7.3 patch_search：源码运行（开发）
@@ -293,7 +293,7 @@ python -m PyInstaller --noconfirm patch_search.spec
 回滚就是把旧版本重新设为最新 —— 版本号回到旧值，各机器会提示"有新版本"（其实是在降到旧版）。
 
 **客户端**：登录后自动查一次 + 顶栏「检查更新」。有新版 → 横幅 + 「立即更新」：
-- Windows：下载 → 校验 sha256 → `update-cc-web.bat` 在进程退出后替换并重启（自动设 `CC_WEB_MCP_CONFIG`，留 `.bak`）
+- Windows：下载 → 校验 sha256 → `update-cc-web.bat` 在进程退出后替换并重启（留 `.bak`）
 - macOS：下载 → 校验 → **原地替换**（Unix 下运行中的二进制可以直接 rename 覆盖，没有 Windows 那种文件锁）
   → 由 `start.sh` 的 `while` 循环重启（cc-web 以退出码 42 退出表示"换了新版本，重启我"；
   终端不变、Ctrl+C 照旧）。**不是从 `start.sh` 启动的就不退出**，只把文件换掉并提示手动重启

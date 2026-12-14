@@ -1,9 +1,10 @@
 // AI Assistant Interface Module
 // This module provides a trait-based abstraction for different AI coding assistants.
 
+pub mod child_cleanup;
 pub mod claude;
+pub mod claude_runtime;
 pub mod codex;
-pub mod mcp_config;
 pub mod pi;
 pub mod streaming;
 pub mod types;

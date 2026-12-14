@@ -26,6 +26,8 @@ export interface Session {
   name?: string;
   agent_session_id?: string;
   history_already_sent?: boolean;
+  /** 导入会话的产物目录；普通任务仍按 node_run/workflow 推导。 */
+  artifact_dir?: string | null;
 }
 
 export interface AssistantInfo {
@@ -100,6 +102,31 @@ export interface EnvCheckItem {
   java_home?: string;
   path?: string | null;
   [key: string]: unknown;
+}
+
+/** Claude Code 运行时诊断（/api/claude/runtime 与 /api/env-check 的 claude 项）。 */
+export interface ClaudeRuntimeInfo extends EnvCheckItem {
+  status?: 'ok' | 'warning' | 'error';
+  display?: string;
+  version?: string | null;
+  version_raw?: string;
+  source_label?: string;
+  launch?: string;
+  launch_label?: string;
+  git_bash?: string | null;
+  model?: string | null;
+  model_display?: string;
+  warnings?: string[];
+  remediation?: string;
+  code?: string;
+  attempts?: string[];
+  bundled_ocr?: string | null;
+  capabilities?: {
+    print: boolean;
+    stream_json: boolean;
+    permission_mode: boolean;
+    resume: boolean;
+  };
 }
 
 export interface EnvVarItem {
@@ -287,6 +314,25 @@ export interface NodePromptConfig {
   [key: string]: unknown;
 }
 
+export interface PromptVariable {
+  id: number | string;
+  variable_key: string;
+  label: string;
+  group_name: string;
+  description?: string | null;
+  example?: string | null;
+  edition: string;
+  stages?: string;
+  source: 'builtin' | 'custom' | string;
+  default_value?: string | null;
+  sensitive?: boolean | number;
+  insertable?: boolean | number;
+  status?: number;
+  sort_order?: number;
+  can_delete?: boolean;
+  [key: string]: unknown;
+}
+
 export interface WorkflowRunRow {
   id: number | string;
   template_name?: string;
@@ -347,5 +393,96 @@ export interface ReleaseRow {
   notes?: string;
   published_at?: string;
   is_latest?: boolean;
+  [key: string]: unknown;
+}
+
+export interface CodeReviewCommit {
+  hash: string;
+  short?: string;
+  author?: string;
+  date?: string;
+  subject?: string;
+  is_merge?: boolean;
+  [key: string]: unknown;
+}
+
+export interface CodeReviewComment {
+  path: string;
+  start_line?: number;
+  end_line?: number;
+  severity?: string;
+  category?: string;
+  content: string;
+  suggestion_code?: string;
+  existing_code?: string;
+  confidence?: number;
+  commit?: string;
+  author?: string;
+  [key: string]: unknown;
+}
+
+export interface CodeReviewSummary {
+  total_files?: number;
+  reviewed_files?: number;
+  skipped_files?: number;
+  coverage_rate?: number;
+  counts?: Record<string, number>;
+  conclusion?: string;
+  [key: string]: unknown;
+}
+
+export interface CodeReviewScope {
+  files: string[];
+  commits: CodeReviewCommit[];
+  base_ref: string;
+  head_ref: string;
+  description: string;
+  patch_path?: string | null;
+  warnings?: string[];
+  counts?: { files: number; commits: number; estimated_batches: number };
+}
+
+export interface CodeReviewRun {
+  id: string;
+  title: string;
+  session_id?: string;
+  session_name?: string;
+  agent_session_id?: string;
+  target_type: 'workspace' | 'commit' | 'commits' | 'range' | 'directory' | 'patch' | string;
+  project_dir: string;
+  project_name?: string;
+  product?: string;
+  version?: string;
+  commit?: string;
+  commits?: CodeReviewCommit[];
+  from_ref?: string;
+  to_ref?: string;
+  paths?: string[];
+  excludes?: string;
+  background?: string;
+  author?: string;
+  requirement?: string;
+  since_tag?: string;
+  pr_url?: string;
+  compare_run_ids?: string[];
+  scope?: CodeReviewScope;
+  depth?: 'quick' | 'standard' | 'deep' | string;
+  status: 'creating' | 'running' | 'completed' | 'partial' | 'failed' | 'cancelled' | string;
+  progress?: Record<string, unknown>;
+  summary?: CodeReviewSummary;
+  comments?: CodeReviewComment[];
+  skipped?: Array<Record<string, unknown>>;
+  behavior_changes?: Array<Record<string, unknown>>;
+  execution?: Record<string, unknown>;
+  conclusion?: string;
+  error?: string;
+  report?: unknown;
+  report_xlsx_path?: string;
+  created_at?: string;
+  updated_at?: string;
+  started_at?: string;
+  finished_at?: string;
+  created_by?: string;
+  reported?: boolean;
   [key: string]: unknown;
 }

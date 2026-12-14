@@ -1,6 +1,10 @@
 import type {
   AdaptRun,
   AssistantInfo,
+  ClaudeRuntimeInfo,
+  CodeReviewCommit,
+  CodeReviewRun,
+  CodeReviewScope,
   EnvCheckItem,
   FileEntry,
   NodeRun,
@@ -83,6 +87,8 @@ export interface SessionDetail {
   messages: Session['messages'];
   created: string;
   modified: string;
+  agent_session_id?: string | null;
+  artifact_dir?: string | null;
 }
 
 export const api = {
@@ -102,6 +108,43 @@ export const api = {
         method: 'PATCH',
         body: JSON.stringify({ name }),
       }),
+    exportPackage: async (
+      id: string,
+      options: {
+        includeToolResults: boolean;
+        includeAttachments: boolean;
+        includeArtifacts: boolean;
+        artifactDir?: string;
+      }
+    ) => {
+      const params = new URLSearchParams({
+        include_tool_results: options.includeToolResults ? '1' : '0',
+        include_attachments: options.includeAttachments ? '1' : '0',
+        include_artifacts: options.includeArtifacts ? '1' : '0',
+      });
+      if (options.includeArtifacts && options.artifactDir) {
+        params.set('artifact_dir', options.artifactDir);
+      }
+      const response = await fetch(
+        `${API_BASE}/api/sessions/${encodeURIComponent(id)}/export?${params.toString()}`
+      );
+      if (!response.ok) {
+        throw new ApiError(await parseError(response), response.status);
+      }
+      return response.blob();
+    },
+    importPackage: (file: File, cwd: string, assistant: string) => {
+      const form = new FormData();
+      form.append('file', file, file.name || 'session.ccwebsession.zip');
+      form.append('cwd', cwd);
+      form.append('assistant', assistant);
+      return request<{
+        success: boolean;
+        sessionId?: string;
+        artifact_dir?: string | null;
+        error?: string;
+      }>('/api/sessions/import', { method: 'POST', body: form });
+    },
   },
 
   agent: {
@@ -116,12 +159,16 @@ export const api = {
         '/api/agent/new',
         { method: 'POST', body: JSON.stringify(body) }
       ),
-    start: (id: string, message: string, display_content?: string) =>
-      request<{ success?: boolean; error?: string }>(
+    start: (id: string, message: string, display_content?: string, client_request_id?: string) =>
+      request<{ success?: boolean; error?: string; accepted?: boolean; duplicate?: boolean }>(
         `/api/agent/${encodeURIComponent(id)}/start`,
         {
           method: 'POST',
-          body: JSON.stringify({ message, ...(display_content ? { display_content } : {}) }),
+          body: JSON.stringify({
+            message,
+            ...(display_content ? { display_content } : {}),
+            ...(client_request_id ? { client_request_id } : {}),
+          }),
         }
       ),
     abort: (id: string) =>
@@ -199,12 +246,29 @@ export const api = {
   envCheck: (home?: string) =>
     request<{
       success: boolean;
-      claude: EnvCheckItem;
+      claude: ClaudeRuntimeInfo;
       python: EnvCheckItem;
       java: EnvCheckItem & { source?: string | null; java_home?: string };
       git_bash: EnvCheckItem & { path?: string };
       home_jdk: EnvCheckItem & { path?: string | null };
+      runtime_jdk?: EnvCheckItem & {
+        base?: string;
+        candidates?: Array<{ version: string; path: string }>;
+      };
     }>(`/api/env-check${home ? `?home=${encodeURIComponent(home)}` : ''}`),
+
+  /** 当前 Claude Code 探测结果（命中缓存时不 spawn 子进程）。 */
+  claudeRuntime: () =>
+    request<{ success: boolean; runtime?: ClaudeRuntimeInfo; error?: ClaudeRuntimeInfo }>(
+      '/api/claude/runtime',
+    ),
+
+  /** 强制重新探测 Claude Code（安装/升级后使用）。 */
+  refreshClaudeRuntime: () =>
+    request<{ success: boolean; runtime?: ClaudeRuntimeInfo; error?: ClaudeRuntimeInfo }>(
+      '/api/claude/runtime/refresh',
+      { method: 'POST' },
+    ),
 
   update: {
     check: (server_url: string, auth_token: string) =>
@@ -242,6 +306,101 @@ export const api = {
         `/api/node/runs/${encodeURIComponent(id)}/ensure-dir`,
         { method: 'POST', body: JSON.stringify({ path }) }
       ),
+  },
+
+  codeReview: {
+    list: () =>
+      request<{ code: number; data: CodeReviewRun[]; host?: string }>('/api/code-review/runs').then(
+        (result) => result.data || []
+      ),
+    get: (id: string) =>
+      request<{ code: number; data: CodeReviewRun }>(
+        `/api/code-review/runs/${encodeURIComponent(id)}`
+      ).then((result) => result.data),
+    put: (id: string, run: CodeReviewRun) =>
+      request<{ code: number }>(`/api/code-review/runs/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        body: JSON.stringify(run),
+      }),
+    remove: (id: string) =>
+      request<{ code: number }>(`/api/code-review/runs/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      }),
+    finalize: (id: string, report: Record<string, unknown>, status?: string) =>
+      request<{ code: number; data: CodeReviewRun }>(
+        `/api/code-review/runs/${encodeURIComponent(id)}/finalize`,
+        { method: 'POST', body: JSON.stringify({ report, status }) }
+      ).then((result) => result.data),
+    cancel: (id: string) =>
+      request<{ code: number; data: CodeReviewRun }>(
+        `/api/code-review/runs/${encodeURIComponent(id)}/cancel`,
+        { method: 'POST' }
+      ).then((result) => result.data),
+    session: (id: string) =>
+      request<{
+        sessionId: string;
+        assistant: string;
+        cwd: string;
+        model: string;
+        name?: string | null;
+        messages: Session['messages'];
+        created: string;
+        modified: string;
+      }>(`/api/code-review/runs/${encodeURIComponent(id)}/session`),
+    commits: (
+      dir: string,
+      options: { limit?: number; author?: string; keyword?: string; since?: string; until?: string } = {}
+    ) => {
+      const params = new URLSearchParams({ dir, limit: String(options.limit ?? 100) });
+      if (options.author) params.set('author', options.author);
+      if (options.keyword) params.set('keyword', options.keyword);
+      if (options.since) params.set('since', options.since);
+      if (options.until) params.set('until', options.until);
+      return request<{ commits: CodeReviewCommit[] }>(
+        `/api/code-review/git/commits?${params.toString()}`
+      ).then((result) => result.commits || []);
+    },
+    tags: (dir: string) =>
+      request<{ tags: string[] }>(
+        `/api/code-review/git/tags?dir=${encodeURIComponent(dir)}`
+      ).then((result) => result.tags || []),
+    scope: (body: {
+      dir: string;
+      kind: string;
+      commits?: string[];
+      author?: string;
+      requirement?: string;
+      since_tag?: string;
+      from_ref?: string;
+      to_ref?: string;
+      pr_url?: string;
+      since?: string;
+      until?: string;
+      excludes?: string;
+      recent_days?: number;
+      path_prefix?: string;
+      patterns?: string[];
+      extensions?: string;
+      change_filter?: string;
+      preset?: string;
+      include_working?: boolean;
+    }) =>
+      request<{ success: boolean; data?: CodeReviewScope; error?: string }>(
+        '/api/code-review/scope',
+        { method: 'POST', body: JSON.stringify(body) }
+      ).then((result) => {
+        if (!result.success || !result.data) {
+          throw new Error(result.error || '解析审查范围失败');
+        }
+        return result.data;
+      }),
+    preview: (body: { dir: string; excludes?: string }) =>
+      request<{ count: number; files: string[]; truncated: boolean }>(
+        '/api/code-review/preview',
+        { method: 'POST', body: JSON.stringify(body) }
+      ),
+    xlsxUrl: (id: string) =>
+      `${API_BASE}/api/code-review/runs/${encodeURIComponent(id)}/report.xlsx`,
   },
 
   adapt: {
@@ -345,6 +504,41 @@ export function openSessionStream(sessionId: string, handlers: StreamHandlers): 
   };
   source.onerror = (event) => handlers.onError?.(event);
   return () => source.close();
+}
+
+/** 页面级全局 SSE：一个标签页只建一条，服务端按订阅集合过滤会话事件。 */
+export function openGlobalStream(
+  clientId: string,
+  sessions: string[],
+  after: number,
+  handlers: StreamHandlers
+): () => void {
+  const params = new URLSearchParams({ client_id: clientId });
+  if (sessions.length) params.set('sessions', sessions.join(','));
+  if (after > 0) params.set('after', String(after));
+  const source = new EventSource(`${API_BASE}/api/events?${params.toString()}`);
+  source.onopen = () => handlers.onOpen?.();
+  source.onmessage = (event) => {
+    if (!event.data) return;
+    try {
+      handlers.onEvent(JSON.parse(event.data) as StreamEvent);
+    } catch {
+      /* 非 JSON 心跳等，忽略 */
+    }
+  };
+  source.onerror = (event) => handlers.onError?.(event);
+  return () => source.close();
+}
+
+export function updateEventSubscriptions(
+  clientId: string,
+  sessions: string[],
+  revision: number
+): Promise<{ success?: boolean; sessions?: number; revision?: number }> {
+  return request('/api/events/subscriptions', {
+    method: 'POST',
+    body: JSON.stringify({ client_id: clientId, sessions, revision }),
+  });
 }
 
 /* ── patch_search 外部服务（带多地址回退） ── */

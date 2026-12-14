@@ -1,4 +1,8 @@
-import { api, openSessionStream } from './api';
+import { api } from './api';
+import {
+  subscribe as subscribeSessionStream,
+  waitForSubscriptions as waitForSessionStreamSubscriptions,
+} from './sessionStreamManager';
 import { patchApi } from './patch';
 import { firstChars, joinPath } from './utils';
 import { useChatStore } from '../store/chat';
@@ -212,12 +216,25 @@ export async function runWorkflowLocal(
     }
 
     let text = '';
-    let promptSent = false;
     let settled = false;
+    let released = false;
+    let unsubscribe: (() => void) | null = null;
+    const releaseStream = () => {
+      if (released) return;
+      released = true;
+      unsubscribe?.();
+    };
+    holder.close = releaseStream;
 
     const finish = async (error: string | null) => {
       if (settled) return;
       settled = true;
+      console.info('[cc-web][workflow] finish', {
+        runId,
+        step: waiting,
+        error,
+        textChars: text.length,
+      });
       holder.close?.();
       // 用户主动结束/重新执行时不再写回结果，避免把已取消的步骤重新收尾。
       if (holder.cancelled) {
@@ -254,25 +271,10 @@ export async function runWorkflowLocal(
       }
     };
 
-    holder.close = openSessionStream(sessionId, {
+    // 同一 session 只保留一条 SSE：聊天页若也打开该会话，会共享这里的订阅。
+    unsubscribe = subscribeSessionStream(sessionId, {
       onEvent: (event) => {
-        if (event.type === 'connected' && !promptSent) {
-          if (holder.cancelled) return;
-          promptSent = true;
-          void api.agent
-            .start(sessionId, pending.prompt, String(data.business_input || '').trim())
-            .then((result) => {
-              if (result && result.success === false) {
-                void finish(result.error || '启动失败');
-                return;
-              }
-              // 提示词已被接受后再跳到会话，用户一进来就能看到实时输出。
-              callbacks.onSessionReady?.(sessionId, waiting);
-            })
-            .catch((error) => {
-              void finish(error instanceof Error ? error.message : '启动失败');
-            });
-        } else if (event.type === 'chunk' && typeof event.content === 'string') {
+        if (event.type === 'chunk' && typeof event.content === 'string') {
           text += event.content;
         } else if (event.type === 'result') {
           // result 可能只是中途收尾，真正的终态是进程退出后的 stream_end。
@@ -283,10 +285,57 @@ export async function runWorkflowLocal(
           void finish(typeof event.message === 'string' ? event.message : '执行出错');
         }
       },
-      onError: () => {
-        if (!promptSent) void finish('无法连接本地执行流');
-      },
+      // 断线由 manager 重连；prompt 已独立提交，不因为 SSE 暂时不可用就判步骤失败。
+      onError: () => {},
     });
+
+    if (holder.cancelled) {
+      releaseStream();
+      active.delete(key);
+      return;
+    }
+
+    // 提交 prompt 不等待 SSE connected：后端先落库并支持事件回放，
+    // 即使第 7 条连接被浏览器排队，步骤也能启动，连上后补播事件。
+    const clientRequestId =
+      globalThis.crypto?.randomUUID?.() ||
+      `workflow-${runId}-${waiting}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    void (async () => {
+      const startedAt = Date.now();
+      await Promise.race([
+        waitForSessionStreamSubscriptions(),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 3000)),
+      ]);
+      console.info('[cc-web][workflow] submit prompt', {
+        runId,
+        step: waiting,
+        sessionId,
+        waitedMs: Date.now() - startedAt,
+        promptChars: pending.prompt.length,
+      });
+      try {
+        const result = await api.agent.start(
+          sessionId,
+          pending.prompt,
+          String(data.business_input || '').trim(),
+          clientRequestId
+        );
+        if (result && result.success === false) {
+          void finish(result.error || '启动失败');
+          return;
+        }
+        // 提示词已被接受后再跳到会话，用户一进来就能看到实时输出。
+        callbacks.onSessionReady?.(sessionId, waiting);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : '启动失败';
+        console.error('[cc-web][workflow] submit prompt failed', {
+          runId,
+          step: waiting,
+          error: message,
+        });
+        void finish(message);
+      }
+    })();
   } catch (error) {
     await release();
     callbacks.onError?.(error instanceof Error ? error.message : '执行本地步骤失败');

@@ -1,5 +1,7 @@
 import { create } from 'zustand';
-import { api, openSessionStream } from '../lib/api';
+import { api } from '../lib/api';
+import { resolveProjectJdk } from '../lib/jdk';
+import { subscribe as subscribeSessionStream } from '../lib/sessionStreamManager';
 import {
   applyEnvSupplement,
   applyPromptSwitches,
@@ -8,6 +10,7 @@ import {
   fbipSkillGuide,
   novicePreflight,
   noviceProblemTypeGuide,
+  renderConditionalBlocks,
 } from '../lib/novicePrompt';
 import { patchApi } from '../lib/patch';
 import { firstChars } from '../lib/utils';
@@ -107,7 +110,10 @@ function joinPath(base: string, ...parts: string[]): string {
 }
 
 function renderTemplate(template: string, variables: Record<string, string>): string {
-  return template.replace(/\{\{(\w+)\}\}/g, (_match, key: string) => variables[key] ?? '');
+  return renderConditionalBlocks(template, variables).replace(
+    /\{\{(\w+)\}\}/g,
+    (_match, key: string) => variables[key] ?? ''
+  );
 }
 
 /** patch_source MCP 的 root：产品名小写 + 版本去点，中间短线（如 fbip-82、nccloud-65）。 */
@@ -188,6 +194,8 @@ function variablesFor(run: LocalNodeRun, extra: Record<string, string> = {}): Re
     log_file_name: run.log_file_name || 'ailog',
     need_debug_log: run.need_debug_log === false ? '否' : '是',
     need_diff_report: run.need_diff_report === false ? '否' : '是',
+    merge_strip_log: run.merge_strip_log === false ? '否' : '是',
+    merge_diff_report: run.merge_diff_report === false ? '否' : '是',
     turn_dir_aisql: joinPath(turnDir, 'aisql.sql'),
     turn_dir_plan: joinPath(turnDir, '分析计划.md'),
     turn_dir_changes: joinPath(turnDir, 'changes.txt'),
@@ -450,20 +458,28 @@ export const useNodeStore = create<NodeState>((set, get) => {
     set((state) => ({ streaming: { ...state.streaming, [run.id]: true } }));
 
     let promptSent = false;
-    const close = openSessionStream(run.session_id, {
+    let fallbackTimer = 0;
+    const clientRequestId =
+      globalThis.crypto?.randomUUID?.() || `run-${run.id}-${Date.now()}`;
+    const send = () => {
+      if (promptSent) return;
+      promptSent = true;
+      if (fallbackTimer) window.clearTimeout(fallbackTimer);
+      api.agent
+        .start(run.session_id!, prompt, displayContent, clientRequestId)
+        .then((result) => {
+          if (result && (result as { success?: boolean }).success === false) {
+            void finish(run.id, (result as { error?: string }).error || '启动失败');
+          }
+        })
+        .catch((error) => {
+          void finish(run.id, error instanceof Error ? error.message : '启动失败');
+        });
+    };
+    const unsubscribe = subscribeSessionStream(run.session_id, {
       onEvent: (event: StreamEvent) => {
-        if (event.type === 'connected' && !promptSent) {
-          promptSent = true;
-          api.agent
-            .start(run.session_id!, prompt, displayContent)
-            .then((result) => {
-              if (result && (result as { success?: boolean }).success === false) {
-                void finish(run.id, (result as { error?: string }).error || '启动失败');
-              }
-            })
-            .catch((error) => {
-              void finish(run.id, error instanceof Error ? error.message : '启动失败');
-            });
+        if (event.type === 'connected') {
+          send();
         } else if (event.type === 'start') {
           const agentSessionId =
             typeof event.agentSessionId === 'string' ? event.agentSessionId : undefined;
@@ -479,13 +495,16 @@ export const useNodeStore = create<NodeState>((set, get) => {
         }
       },
       onError: () => {
-        if (!promptSent) {
-          // 连接失败：交给用户重试，避免无限重连
-          void finish(run.id, '无法连接执行流，请稍后重试');
-        }
+        // SSE 不可用也必须提交 prompt，避免任务空转；实时展示由轮询兜底。
+        send();
       },
     });
-    activeStreams.set(run.id, close);
+    // 2 秒兜底：不依赖 connected。
+    fallbackTimer = window.setTimeout(send, 2000);
+    activeStreams.set(run.id, () => {
+      if (fallbackTimer) window.clearTimeout(fallbackTimer);
+      unsubscribe();
+    });
   };
 
   return {
@@ -516,6 +535,7 @@ export const useNodeStore = create<NodeState>((set, get) => {
     create: async (options) => {
       const id = newRunId();
       const env = options.env;
+      const jdkInfo = await resolveProjectJdk(env);
       const envSnapshot = {
         project_name: env.project_name,
         product_id: env.product_id,
@@ -527,7 +547,9 @@ export const useNodeStore = create<NodeState>((set, get) => {
         local_service_address: env.local_service_address,
         patch_output_path: env.patch_output_path,
         local_skill_path: env.local_skill_path,
-        local_jdk_path: env.local_jdk_path,
+        local_jdk_path: jdkInfo.path || env.local_jdk_path,
+        local_jdk_source: jdkInfo.source,
+        local_jdk_version: jdkInfo.version,
         db_connection: env.db_connection,
         debug_address: env.debug_address,
         record_url: env.record_url,
@@ -655,7 +677,7 @@ export const useNodeStore = create<NodeState>((set, get) => {
         activeStreams.delete(run.id);
       }
       set((state) => ({ streaming: { ...state.streaming, [run.id]: true } }));
-      const close = openSessionStream(run.session_id, {
+      const close = subscribeSessionStream(run.session_id, {
         onEvent: (event) => {
           if (event.type === 'start') {
             const sid =
@@ -737,7 +759,7 @@ export const useNodeStore = create<NodeState>((set, get) => {
         activeStreams.delete(id);
       }
       set((state) => ({ streaming: { ...state.streaming, [id]: true } }));
-      const close = openSessionStream(sessionForMerge, {
+      const close = subscribeSessionStream(sessionForMerge, {
         onEvent: (event) => {
           if (event.type === 'stream_end') {
             void finish(id, null);

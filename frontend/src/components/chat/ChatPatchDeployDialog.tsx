@@ -415,7 +415,6 @@ export function ChatPatchDeployDialog({
                 <div className="flex flex-wrap gap-2">
                   <Badge tone="warning">已存在 {plan.stats.replace}</Badge>
                   <Badge tone="success">新增 {plan.stats.add}</Badge>
-                  <Badge tone="accent">jar内同名类 {plan.stats.shadow}</Badge>
                   <Badge tone="muted">忽略 {plan.stats.ignored}</Badge>
                   {plan.stats.errors > 0 && <Badge tone="danger">错误 {plan.stats.errors}</Badge>}
                 </div>

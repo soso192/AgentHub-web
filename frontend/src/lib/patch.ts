@@ -13,6 +13,7 @@ import type {
   Product,
   ProjectEnv,
   PromptConfig,
+  PromptVariable,
   ReleaseRow,
   SessionArchiveRow,
   WorkDirectory,
@@ -225,6 +226,28 @@ export const patchApi = {
       })}`
     ),
 
+  promptVariables: (edition: 'dev' | 'novice' = 'dev') =>
+    patchRequest<PromptVariable[]>(
+      `/api/prompt-variables${toQuery({ edition })}`
+    ),
+
+  savePromptVariable: (body: Record<string, unknown>, id?: string | number) =>
+    patchRequest<unknown>(id ? `/api/prompt-variables/${id}` : '/api/prompt-variables', {
+      method: id ? 'PUT' : 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  deletePromptVariable: (id: string | number) =>
+    patchRequest<unknown>(`/api/prompt-variables/${id}`, { method: 'DELETE' }),
+
+  seedPromptVariables: () =>
+    patchRequest<{ inserted: string[] }>('/api/prompt-variables/seed', { method: 'POST' }),
+
+  promptVariableRuntime: (edition: 'dev' | 'novice' = 'dev') =>
+    patchRequest<Record<string, string>>(
+      `/api/prompt-variables/runtime${toQuery({ edition })}`
+    ),
+
   workflowRuns: (page: number, size: number) =>
     patchRequest<Paged<WorkflowRunRow>>(`/api/workflows/runs?page=${page}&size=${size}`),
 
@@ -375,6 +398,14 @@ export const patchApi = {
 
   deleteProblemRun: (id: string) =>
     patchRequest<unknown>(`/api/problem-runs/${id}`, { method: 'DELETE' }),
+
+  reportCodeReview: (body: Record<string, unknown>) =>
+    patchRequest<unknown>('/api/code-review-runs', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  codeReviews: () => patchRequest<Record<string, unknown>[]>('/api/code-review-runs'),
 
   archiveSessions: (params: {
     user_id?: string;

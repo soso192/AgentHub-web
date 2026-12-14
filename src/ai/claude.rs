@@ -1,10 +1,13 @@
 use super::{AiAssistant, types::*};
+use super::claude_runtime::{
+    build_claude_command, ClaudeRuntime, ClaudeRuntimeCache, CommandPurpose,
+};
 use super::streaming::{self, StreamResult};
 use async_trait::async_trait;
 use std::collections::HashMap;
-use std::process::{Command, Stdio};
-use std::io::Write;
-use std::sync::RwLock;
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::io::{BufRead, BufReader, Write};
+use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -25,7 +28,7 @@ fn claude_model_arg(model: &str) -> Option<&str> {
 pub fn claude_model_display(model: &str) -> String {
     match claude_model_arg(model) {
         Some(value) => value.to_string(),
-        None => "默认（settings.json）".to_string(),
+        None => "默认（CLI）".to_string(),
     }
 }
 
@@ -35,10 +38,23 @@ pub struct ClaudeAssistant {
     // 外层 handle 只需读锁（可共享），建会话与并发流式互不阻塞。
     sessions: RwLock<HashMap<String, ClaudeSession>>,
     default_model: String,
-    git_bash_path: Option<String>,
-    claude_cmd: String,
-    /// cc-web 自带的 MCP 配置（解析后的绝对路径），None 表示没配 → 不加 --mcp-config
-    mcp_config_path: Option<String>,
+    /// Claude Code 的查找、版本/能力校验与缓存（与 AppState 共享）。
+    runtime_cache: Arc<ClaudeRuntimeCache>,
+    /// 常驻 Claude 进程：cc-web session_id → 进程。每轮复用，不再重复 spawn/--resume。
+    processes: Mutex<HashMap<String, Arc<Mutex<ClaudeProcess>>>>,
+}
+
+struct ClaudeProcess {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    stderr: Arc<Mutex<String>>,
+    agent_session_id: Option<String>,
+    pid: u32,
+    cwd: String,
+    model: String,
+    turns: u64,
+    last_used: std::time::Instant,
 }
 
 struct ClaudeSession {
@@ -55,302 +71,49 @@ impl Clone for ClaudeSession {
     }
 }
 
-/// 在 Git 安装根目录下找 bash.exe。
-#[cfg(windows)]
-fn git_bash_in_root(root: &std::path::Path) -> Option<String> {
-    for rel in [r"bin\bash.exe", r"usr\bin\bash.exe"] {
-        let candidate = root.join(rel);
-        if candidate.is_file() {
-            return Some(candidate.to_string_lossy().into_owned());
-        }
-    }
-    None
-}
-
-#[cfg(windows)]
-fn is_wsl_or_store_bash(path: &std::path::Path) -> bool {
-    let lowered = path.to_string_lossy().to_lowercase();
-    lowered.contains(r"\windows\system32\") || lowered.contains(r"\windowsapps\")
-}
-
-/// 从 git.exe 位置反推 Git 根目录：git.exe 常见于 `<root>\cmd`、
-/// `<root>\bin` 或 `<root>\mingw64\bin`，逐级向上找 `bin\bash.exe`。
-#[cfg(windows)]
-fn git_bash_from_git_exe(git_exe: &std::path::Path) -> Option<String> {
-    let mut current = git_exe.parent();
-    for _ in 0..4 {
-        let dir = current?;
-        if let Some(found) = git_bash_in_root(dir) {
-            return Some(found);
-        }
-        current = dir.parent();
-    }
-    None
-}
-
-/// 查找 Git Bash 的真实路径（仅 Windows 返回路径；macOS/Linux 由调用方直接查 bash）。
-///
-/// 顺序：
-/// 1. `CLAUDE_CODE_GIT_BASH_PATH`（必须是真实文件）；
-/// 2. PATH 里的 `bash.exe` / `git.exe`（`git.exe` 位于 `Git\cmd` 时反推安装根目录）；
-/// 3. `where git` 兜底；
-/// 4. Git for Windows 常见安装目录。
-///
-/// 显式排除 `C:\Windows\System32\bash.exe`（WSL 启动器）和 WindowsApps 别名。
-#[cfg(windows)]
-pub(crate) fn find_git_bash_path() -> Option<String> {
-    if let Ok(value) = std::env::var("CLAUDE_CODE_GIT_BASH_PATH") {
-        let value = value.trim();
-        if !value.is_empty() {
-            let path = std::path::Path::new(value);
-            if path.is_file() && !is_wsl_or_store_bash(path) {
-                return Some(value.to_string());
-            }
-        }
-    }
-
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let direct = dir.join("bash.exe");
-            if direct.is_file() && !is_wsl_or_store_bash(&direct) {
-                return Some(direct.to_string_lossy().into_owned());
-            }
-            let git_exe = dir.join("git.exe");
-            if git_exe.is_file() {
-                if let Some(found) = git_bash_from_git_exe(&git_exe) {
-                    return Some(found);
-                }
-            }
-            if let Some(found) = git_bash_in_root(&dir) {
-                return Some(found);
-            }
-        }
-    }
-
-    if let Ok(output) = Command::new("where")
-        .arg("git")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-    {
-        if output.status.success() {
-            for line in String::from_utf8_lossy(&output.stdout).lines() {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                if let Some(found) = git_bash_from_git_exe(std::path::Path::new(line)) {
-                    return Some(found);
-                }
-            }
-        }
-    }
-
-    let mut roots: Vec<std::path::PathBuf> = Vec::new();
-    for key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
-        if let Ok(value) = std::env::var(key) {
-            if !value.trim().is_empty() {
-                let base = std::path::PathBuf::from(value);
-                roots.push(base.join("Git"));
-                if key == "LOCALAPPDATA" {
-                    roots.push(base.join("Programs").join("Git"));
-                }
-            }
-        }
-    }
-    roots.push(std::path::PathBuf::from(r"C:\Git"));
-    roots.push(std::path::PathBuf::from(r"D:\Downloads\Software\Git"));
-    roots.into_iter().find_map(|root| git_bash_in_root(&root))
-}
-
-#[cfg(not(windows))]
-pub(crate) fn find_git_bash_path() -> Option<String> {
-    None
-}
-
 impl ClaudeAssistant {
-    pub fn new() -> Self {
-        let default_model = Self::read_default_model().unwrap_or_else(|| {
-            log::warn!("[claude] no settings.json found, default model set to 'unknown'");
-            "unknown".to_string()
-        });
-
-        let claude_cmd = Self::find_claude_cmd();
-
-        // 找到 git-bash 的真实路径则用它（显式设置能覆盖 claude 自己的探测）；
-        // 找不到就**不设置**这个变量（None），让 claude 自己探测。以前找不到会退回
-        // 字面量 "bash"，claude 拿到一个不存在的路径会直接启动失败（退出码 1、
-        // 报 unable to find CLAUDE_CODE_GIT_BASH_PATH path "bash"）——设错值比不设更糟。
-        let git_bash_path: Option<String> = std::env::var("CLAUDE_CODE_GIT_BASH_PATH")
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .and_then(|value| {
-                // 显式给的值也必须真实存在：指向不存在路径的值与字面量 "bash" 一样，
-                // 会让 claude 启动即退（stderr 报 unable to find CLAUDE_CODE_GIT_BASH_PATH）。
-                // 忽略坏值、落到下面的候选路径，比把它原样传下去好。
-                if std::path::Path::new(&value).is_file() {
-                    Some(value)
-                } else {
-                    log::warn!("[claude] CLAUDE_CODE_GIT_BASH_PATH 指向的 {} 不存在，忽略该值", value);
-                    None
-                }
-            })
-            .or_else(find_git_bash_path);
-
-        let mcp_config_path = super::mcp_config::resolve_mcp_config()
-            .map(|path| path.to_string_lossy().to_string());
+    /// 与 AppState 共享同一份运行时缓存：环境检查页、`/api/claude/runtime`
+    /// 与实际会话使用同一探测结果。
+    pub fn with_runtime_cache(runtime_cache: Arc<ClaudeRuntimeCache>) -> Self {
+        let runtime = runtime_cache.get_or_detect();
+        let default_model = match &runtime {
+            Ok(runtime) => runtime.model_hint.clone().unwrap_or_default(),
+            Err(error) => {
+                log::warn!(
+                    "[claude] 未找到可用的 Claude Code CLI：{}（建议：{}）",
+                    error.message,
+                    error.remediation
+                );
+                String::new()
+            }
+        };
 
         Self {
             sessions: RwLock::new(HashMap::new()),
             default_model,
-            git_bash_path,
-            claude_cmd,
-            mcp_config_path,
+            runtime_cache,
+            processes: Mutex::new(HashMap::new()),
         }
     }
 
-    /// 给 claude 追加 MCP 参数；未配置 MCP 时返回空 vec（即照旧不加 flag）
-    ///
-    /// 只在这里拼一次，四处调用点都走它，避免漏掉一处导致「有的会话有 MCP、有的没有」。
-    /// is_available()/version() 不用它：那两个只跑 --version 做探测，带上 flag 会去
-    /// spawn MCP 子进程，又慢又可能因为 exe 没部署而失败。
-    fn mcp_flags(&self) -> Vec<String> {
-        match &self.mcp_config_path {
-            Some(path) => vec!["--mcp-config".to_string(), path.clone()],
-            None => Vec::new(),
-        }
-    }
-
-    /// 查找 Claude CLI 可执行文件路径
-    ///
-    /// 搜索优先级：
-    /// 1. CLAUDE_CMD 环境变量
-    /// 2. PATH 中的 claude / claude.exe
-    /// 3. npm 全局安装路径
-    /// 4. 常见安装路径
-    /// 5. fallback: "claude"
-    fn find_claude_cmd() -> String {
-        Self::resolve_claude_cmd().unwrap_or_else(|| {
-            log::warn!("[claude] not found, falling back to 'claude'");
-            "claude".to_string()
+    /// 取当前运行时；错误信息带可操作建议，直接用于前端展示。
+    fn runtime(&self) -> Result<ClaudeRuntime, String> {
+        self.runtime_cache.get_or_detect().map_err(|error| {
+            format!("{}（建议：{}）", error.message, error.remediation)
         })
     }
 
-    /// 解析 Claude Code CLI 的启动命令；找不到时返回 None。
-    ///
-    /// 返回值可能是：
-    /// - 可执行文件路径（`CLAUDE_CMD` / npm 全局安装）；
-    /// - `node:<cli.js>`（npm 全局 node_modules 安装，需要 node 启动）；
-    /// - `claude.cmd` / `claude`（PATH 中找到）。
-    pub(crate) fn resolve_claude_cmd() -> Option<String> {
-        // 1. 环境变量
-        if let Ok(path) = std::env::var("CLAUDE_CMD") {
-            if std::path::Path::new(&path).is_file() {
-                log::info!("[claude] found via CLAUDE_CMD: {}", path);
-                return Some(path);
-            }
-        }
-
-        // 2. npm 全局安装路径（优先检查文件是否存在，比 spawn 子进程更快）
-        if let Some(home) = dirs::home_dir() {
-            let npm_paths = if cfg!(target_os = "windows") {
-                vec![
-                    home.join("AppData").join("Roaming").join("npm").join("claude.cmd"),
-                    home.join("AppData").join("Roaming").join("npm").join("claude.exe"),
-                    home.join("AppData").join("Roaming").join("npm").join("claude"),
-                ]
-            } else {
-                vec![
-                    home.join(".npm-global").join("bin").join("claude"),
-                    home.join(".local").join("bin").join("claude"),
-                ]
-            };
-            for path in &npm_paths {
-                if path.is_file() {
-                    log::info!("[claude] found at: {}", path.display());
-                    return Some(path.to_string_lossy().to_string());
-                }
-            }
-
-            // 3. node_modules 全局安装（通过 node + cli.js 调用）
-            let global_node_modules = home.join("AppData").join("Roaming").join("npm").join("node_modules");
-            if global_node_modules.exists() {
-                let claude_cli = global_node_modules.join("@anthropic-ai").join("claude-code").join("cli.js");
-                if claude_cli.is_file() {
-                    log::info!("[claude] found via node_modules: {}", claude_cli.display());
-                    return Some(format!("node:{}", claude_cli.to_string_lossy()));
-                }
-            }
-
-            // 4. Linux/macOS 常见路径
-            let common_paths = vec![
-                "/usr/local/bin/claude",
-                "/usr/bin/claude",
-            ];
-            for path in &common_paths {
-                if std::path::Path::new(path).is_file() {
-                    log::info!("[claude] found at: {}", path);
-                    return Some(path.to_string());
-                }
-            }
-        }
-
-        // 5. 尝试 PATH 中直接运行（spawn 子进程检测，放最后）
-        // Windows 上需要分别尝试 claude、claude.cmd、claude.exe
-        if cfg!(target_os = "windows") {
-            for name in &["claude.cmd", "claude.exe", "claude"] {
-                if Command::new("cmd.exe").arg("/C").arg(name).arg("--version")
-                    .stdout(Stdio::null()).stderr(Stdio::null())
-                    .output().map(|o| o.status.success()).unwrap_or(false)
-                {
-                    log::info!("[claude] found in PATH as: {}", name);
-                    return Some(name.to_string());
-                }
-            }
+    /// 默认模型已经在 Claude Code 的 settings.json 里，不再重复传 `--model`。
+    /// 手动运行 `claude` 时也不传；这样避免 `unrecognized_model` 和不同运行时
+    /// 对自定义模型字符串的解析差异。只有用户显式选了别的模型才传。
+    fn pass_model_arg(&self, model: &str) -> Option<String> {
+        let value = claude_model_arg(model)?;
+        let default = self.default_model.trim();
+        if !default.is_empty() && value.eq_ignore_ascii_case(default) {
+            None
         } else {
-            if Command::new("claude").arg("--version")
-                .stdout(Stdio::null()).stderr(Stdio::null())
-                .output().map(|o| o.status.success()).unwrap_or(false)
-            {
-                log::info!("[claude] found in PATH");
-                return Some("claude".to_string());
-            }
+            Some(value.to_string())
         }
-
-        None
-    }
-
-    /// 创建 Claude 命令（处理 node: 前缀和 .cmd 文件）
-    fn create_claude_command(&self) -> Command {
-        if self.claude_cmd.starts_with("node:") {
-            let cli_js = &self.claude_cmd[5..];
-            let mut cmd = Command::new("node");
-            cmd.arg(cli_js);
-            cmd
-        } else if self.claude_cmd.ends_with(".cmd") && cfg!(target_os = "windows") {
-            let mut cmd = Command::new("cmd.exe");
-            cmd.arg("/C").arg(&self.claude_cmd);
-            cmd
-        } else {
-            Command::new(&self.claude_cmd)
-        }
-    }
-
-    fn read_default_model() -> Option<String> {
-        let settings_path = dirs::home_dir()?.join(".claude").join("settings.json");
-        let content = std::fs::read_to_string(settings_path).ok()?;
-        let settings: serde_json::Value = serde_json::from_str(&content).ok()?;
-
-        settings.get("env")
-            .and_then(|e| e.get("ANTHROPIC_MODEL"))
-            .and_then(|m| m.as_str())
-            .map(String::from)
-            .or_else(|| {
-                settings.get("model")
-                    .and_then(|m| m.as_str())
-                    .map(String::from)
-            })
     }
 
     /// 从 ~/.claude/settings.json 的环境变量中提取模型列表
@@ -517,6 +280,708 @@ fn read_substantive_result(cwd: &str) -> Option<String> {
     None
 }
 
+impl ClaudeAssistant {
+    fn persistent_mode_enabled(&self) -> bool {
+        std::env::var("CCWEB_CLAUDE_MODE")
+            .map(|value| value.trim().to_ascii_lowercase() != "oneshot")
+            .unwrap_or(true)
+    }
+
+    fn kill_process(process: &Arc<Mutex<ClaudeProcess>>) {
+        if let Ok(mut process) = process.lock() {
+            #[cfg(windows)]
+            {
+                use std::process::Command;
+                let _ = Command::new("taskkill")
+                    .args(["/F", "/T", "/PID", &process.pid.to_string()])
+                    .output();
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = process.child.kill();
+            }
+        }
+    }
+
+    /// 启动一个常驻 Claude 进程：`--print --input-format stream-json`。
+    /// stdin 保持打开，后续每轮只写一条 user JSON，不再 spawn/--resume。
+    fn spawn_persistent_process(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        model: &str,
+        resume: Option<&str>,
+    ) -> Result<Arc<Mutex<ClaudeProcess>>, String> {
+        let runtime = self.runtime()?;
+        let mut args: Vec<String> = vec![
+            "--print".to_string(),
+            "--input-format".to_string(),
+            "stream-json".to_string(),
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+            "--verbose".to_string(),
+            "--replay-user-messages".to_string(),
+            "--permission-mode".to_string(),
+            "bypassPermissions".to_string(),
+        ];
+        if let Some(model_value) = self.pass_model_arg(model) {
+            args.push("--model".to_string());
+            args.push(model_value);
+        }
+        if let Some(resume_id) = resume {
+            args.push("--resume".to_string());
+            args.push(resume_id.to_string());
+        }
+
+        log::info!(
+            "[claude-proc] spawn session={}, cwd={}, resume={:?}, args={:?}",
+            session_id,
+            cwd,
+            resume,
+            args
+        );
+
+        let mut cmd = build_claude_command(
+            &runtime,
+            CommandPurpose::Dev,
+            std::path::Path::new(cwd),
+            &args,
+            &[],
+        )?;
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut spawn_attempt = 0u32;
+        let mut child = loop {
+            match cmd.spawn() {
+                Ok(child) => break child,
+                Err(error) => {
+                    let message = error.to_string();
+                    let transient = message.contains("1455")
+                        || message.contains("页面文件太小")
+                        || message.contains("not enough memory")
+                        || message.contains("insufficient memory");
+                    if transient && spawn_attempt < 8 {
+                        spawn_attempt += 1;
+                        let delay_ms = 1000 * u64::from(spawn_attempt);
+                        log::warn!(
+                            "[claude-proc] spawn failed (attempt {}/8), session={}, retry in {}ms: {}",
+                            spawn_attempt,
+                            session_id,
+                            delay_ms,
+                            message
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                        continue;
+                    }
+                    return Err(format!("Failed to start Claude: {}", message));
+                }
+            }
+        };
+
+        let pid = child.id();
+        log::info!("[claude-proc] spawned session={}, pid={}", session_id, pid);
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "claude stdin unavailable".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "claude stdout unavailable".to_string())?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| "claude stderr unavailable".to_string())?;
+
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        let stderr_holder = Arc::clone(&stderr_buf);
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                log::warn!("[claude-proc][stderr] {}", line);
+                if let Ok(mut text) = stderr_holder.lock() {
+                    text.push_str(&line);
+                    text.push('\n');
+                    if text.len() > 64 * 1024 {
+                        let keep = text.len().saturating_sub(64 * 1024);
+                        text.drain(..keep);
+                    }
+                }
+            }
+        });
+
+        Ok(Arc::new(Mutex::new(ClaudeProcess {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+            stderr: stderr_buf,
+            agent_session_id: None,
+            pid,
+            cwd: cwd.to_string(),
+            model: model.to_string(),
+            turns: 0,
+            last_used: std::time::Instant::now(),
+        })))
+    }
+
+    fn stream_session_persistent(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        model: &str,
+        message: &str,
+        tx: Option<&broadcast::Sender<String>>,
+        existing_agent_session_id: Option<&str>,
+        pid_callback: Option<Box<dyn Fn(u32) + Send>>,
+        on_result_callback: Option<Box<dyn Fn() + Send>>,
+    ) -> StreamResult {
+        log::info!(
+            "[claude-proc] turn_start session={}, resume={:?}, prompt_chars={}",
+            session_id,
+            existing_agent_session_id,
+            message.chars().count()
+        );
+
+        // 先在短锁里查找/清理旧进程；真正的 spawn 在锁外完成，
+        // 避免一个进程的启动重试阻塞其他会话。
+        let existing = {
+            let mut processes = self.processes.lock().unwrap_or_else(|e| e.into_inner());
+            let mut replace = false;
+            if let Some(current) = processes.get(session_id) {
+                if let Ok(mut process) = current.lock() {
+                    let alive = process.child.try_wait().ok().flatten().is_none();
+                    if !alive || process.cwd != cwd || process.model != model {
+                        replace = true;
+                    }
+                } else {
+                    replace = true;
+                }
+            }
+            if replace {
+                if let Some(old) = processes.remove(session_id) {
+                    Self::kill_process(&old);
+                }
+            }
+            processes.get(session_id).cloned()
+        };
+
+        let entry = if let Some(current) = existing {
+            current
+        } else {
+            let spawned =
+                match self.spawn_persistent_process(session_id, cwd, model, existing_agent_session_id) {
+                    Ok(process) => process,
+                    Err(error) => {
+                        log::error!("[claude-proc] spawn failed session={}: {}", session_id, error);
+                        crate::api::event_store::publish(session_id, tx, serde_json::json!({
+                            "type": "error",
+                            "message": error
+                        }));
+                        return StreamResult { agent_session_id: None, pid: None, result_sent: false };
+                    }
+                };
+            let mut processes = self.processes.lock().unwrap_or_else(|e| e.into_inner());
+            // 极端情况下另一个请求已插入进程，优先复用已有的。
+            if let Some(current) = processes.get(session_id) {
+                Self::kill_process(&spawned);
+                current.clone()
+            } else {
+                processes.insert(session_id.to_string(), spawned.clone());
+                spawned
+            }
+        };
+
+        let mut process = match entry.lock() {
+            Ok(process) => process,
+            Err(error) => {
+                log::error!("[claude-proc] process lock poisoned session={}: {}", session_id, error);
+                return StreamResult { agent_session_id: None, pid: None, result_sent: false };
+            }
+        };
+
+        let pid = process.pid;
+        if let Some(callback) = pid_callback {
+            callback(pid);
+        }
+
+        let turn_session_id = process
+            .agent_session_id
+            .clone()
+            .or_else(|| existing_agent_session_id.map(str::to_string))
+            .unwrap_or_default();
+
+        // Claude Code stream-json 输入协议：一行一个 JSON。
+        // uuid 用于把本轮 result 和当前用户消息对应起来；后台任务可能在本轮
+        // result 之后插入自己的 result，不能把它误判成本轮结束。
+        let turn_uuid = Uuid::new_v4().to_string();
+        let payload = serde_json::json!({
+            "type": "user",
+            "uuid": turn_uuid,
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": message}]
+            },
+            "parent_tool_use_id": null,
+            "session_id": turn_session_id
+        });
+
+        if let Err(error) = writeln!(process.stdin, "{}", payload).and_then(|_| process.stdin.flush()) {
+            let detail = process
+                .stderr
+                .lock()
+                .map(|text| text.clone())
+                .unwrap_or_default();
+            log::error!("[claude-proc] write stdin failed session={}: {}", session_id, error);
+            drop(process);
+            Self::kill_process(&entry);
+            self.processes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(session_id);
+            crate::api::event_store::publish(session_id, tx, serde_json::json!({
+                "type": "error",
+                "message": format!("Claude 常驻进程写入失败：{}（stderr: {}）", error, detail.trim())
+            }));
+            return StreamResult { agent_session_id: None, pid: Some(pid), result_sent: false };
+        }
+
+        let mut line_count = 0u64;
+        let mut result_sent = false;
+        let mut agent_session_id = process.agent_session_id.clone();
+        let mut read_error: Option<String> = None;
+        // --replay-user-messages 会回显一条 user 事件；某些 CLI 版本会用
+        // 自己生成的 uuid 作为 result.user_message_uuid。把回显 uuid 也作为
+        // 本轮匹配目标，避免结果被误判成后台任务而一直等不到 turn_end。
+        let mut effective_result_uuid = turn_uuid.clone();
+        let mut saw_any_result = false;
+
+        loop {
+            let mut line = String::new();
+            match process.stdout.read_line(&mut line) {
+                Ok(0) => {
+                    log::warn!(
+                        "[claude-proc] stdout EOF session={}, lines={}, turns={}",
+                        session_id,
+                        line_count,
+                        process.turns
+                    );
+                    break;
+                }
+                Ok(_) => {
+                    line_count += 1;
+                    // 只处理属于本轮 user message 的 result；后台任务/上轮残留的
+                    // result 的 user_message_uuid 不同，直接跳过，等本轮真正的 result。
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
+                        let event_type = value.get("type").and_then(|v| v.as_str());
+                        if event_type == Some("user")
+                            && value.get("isReplay").and_then(|v| v.as_bool()) == Some(true)
+                        {
+                            if let Some(uuid) = value.get("uuid").and_then(|v| v.as_str()) {
+                                effective_result_uuid = uuid.to_string();
+                                log::debug!(
+                                    "[claude-proc] replay uuid session={}, uuid={}",
+                                    session_id,
+                                    uuid
+                                );
+                            }
+                        }
+                        if event_type == Some("result") {
+                            if let Some(result_uuid) = value
+                                .get("user_message_uuid")
+                                .and_then(|v| v.as_str())
+                            {
+                                if result_uuid != turn_uuid
+                                    && result_uuid != effective_result_uuid
+                                {
+                                    if !saw_any_result {
+                                        // 某些 CLI 版本会改写 result.user_message_uuid，
+                                        // 第一条 result 仍然属于当前 turn；不能因为 uuid
+                                        // 对不上就永久等待，否则前端一直“思考中”。
+                                        log::warn!(
+                                            "[claude-proc] first result uuid mismatch, treating as current turn session={}, uuid={}, expected={}/{}",
+                                            session_id,
+                                            result_uuid,
+                                            turn_uuid,
+                                            effective_result_uuid
+                                        );
+                                    } else {
+                                        log::info!(
+                                            "[claude-proc] ignore stale/background result session={}, uuid={}, expected={}/{}",
+                                            session_id,
+                                            result_uuid,
+                                            turn_uuid,
+                                            effective_result_uuid
+                                        );
+                                        continue;
+                                    }
+                                }
+                                saw_any_result = true;
+                            }
+                        }
+                    }
+                    let (sid, sent) =
+                        streaming::process_stream_line(&line, session_id, model, tx);
+                    if let Some(sid) = sid {
+                        agent_session_id = Some(sid.clone());
+                        process.agent_session_id = Some(sid);
+                    }
+                    if sent {
+                        result_sent = true;
+                        log::info!(
+                            "[claude-proc] result received session={}, lines={}, result_uuid={:?}",
+                            session_id,
+                            line_count,
+                            serde_json::from_str::<serde_json::Value>(&line)
+                                .ok()
+                                .and_then(|value| value
+                                    .get("user_message_uuid")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string))
+                        );
+                        if let Some(callback) = on_result_callback.as_ref() {
+                            callback();
+                        }
+                        break;
+                    }
+                }
+                Err(error) => {
+                    read_error = Some(error.to_string());
+                    log::error!("[claude-proc] read stdout failed session={}: {}", session_id, error);
+                    break;
+                }
+            }
+        }
+
+        process.turns += 1;
+        process.last_used = std::time::Instant::now();
+
+        if !result_sent {
+            let stderr_text = process
+                .stderr
+                .lock()
+                .map(|text| text.clone())
+                .unwrap_or_default();
+            let detail = if let Some(error) = read_error {
+                error
+            } else if stderr_text.trim().is_empty() {
+                "stdout EOF（stderr 无输出）".to_string()
+            } else {
+                stderr_text.chars().take(800).collect()
+            };
+            drop(process);
+            Self::kill_process(&entry);
+            self.processes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(session_id);
+            crate::api::event_store::publish(session_id, tx, serde_json::json!({
+                "type": "error",
+                "message": format!("Claude 常驻进程异常退出：{}", detail.trim())
+            }));
+        }
+
+        log::info!(
+            "[claude-proc] turn_end session={}, lines={}, result_sent={}, agent_session_id={:?}",
+            session_id,
+            line_count,
+            result_sent,
+            agent_session_id
+        );
+
+        StreamResult {
+            agent_session_id,
+            pid: Some(pid),
+            result_sent,
+        }
+    }
+    fn stream_session_oneshot(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        model: &str,
+        message: &str,
+        tx: Option<&broadcast::Sender<String>>,
+        existing_agent_session_id: Option<&str>,
+        pid_callback: Option<Box<dyn Fn(u32) + Send>>,
+        on_result_callback: Option<Box<dyn Fn() + Send>>,
+    ) -> StreamResult {
+        log::info!("[claude] stream_session: session={}, model={}, resume={:?}", session_id, model, existing_agent_session_id);
+
+        let mut args: Vec<String> = vec![
+            "--print".to_string(),
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+            "--verbose".to_string(),
+            "--permission-mode".to_string(),
+            "bypassPermissions".to_string(),
+        ];
+        // 空/unknown 不传 --model（交给 claude 自己的 settings.json 默认值）
+        if let Some(model_value) = self.pass_model_arg(model) {
+            args.push("--model".to_string());
+            args.push(model_value.to_string());
+        }
+
+        if let Some(resume_id) = existing_agent_session_id {
+            args.push("--resume".to_string());
+            args.push(resume_id.to_string());
+        }
+
+        let runtime = match self.runtime() {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                log::error!("[claude] runtime unavailable: {}", error);
+                crate::api::event_store::publish(session_id, tx, serde_json::json!({
+                    "type": "error",
+                    "message": error
+                }));
+                return StreamResult { agent_session_id: None, pid: None, result_sent: false };
+            }
+        };
+        log::info!(
+            "[claude] runtime: path={}, source={}, launch={}",
+            runtime.path.display(),
+            runtime.source.as_str(),
+            runtime.launch.display()
+        );
+        log::info!(
+            "[claude] launching: session={}, cwd={}, prompt_chars={}, args={:?}",
+            session_id,
+            cwd,
+            message.chars().count(),
+            args
+        );
+        let mut cmd = match build_claude_command(
+            &runtime,
+            CommandPurpose::Dev,
+            std::path::Path::new(cwd),
+            &args,
+            &[],
+        ) {
+            Ok(cmd) => cmd,
+            Err(error) => {
+                log::error!("[claude] failed to build command: {}", error);
+                crate::api::event_store::publish(session_id, tx, serde_json::json!({
+                    "type": "error",
+                    "message": error
+                }));
+                return StreamResult { agent_session_id: None, pid: None, result_sent: false };
+            }
+        };
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        // Windows 在并发进程很多时会瞬时返回 os error 1455（页面文件/提交内存不足）。
+        // 这不是永久错误：稍等片刻、等其他 Claude 进程退出/让出提交内存后重试，
+        // 往往能成功；直接失败会让用户看到“启动即退出”。
+        let mut spawn_attempt = 0u32;
+        let mut child = loop {
+            match cmd.spawn() {
+                Ok(child) => break child,
+                Err(error) => {
+                    let message = error.to_string();
+                    let transient = message.contains("1455")
+                        || message.contains("页面文件太小")
+                        || message.contains("not enough memory")
+                        || message.contains("insufficient memory");
+                    if transient && spawn_attempt < 8 {
+                        spawn_attempt += 1;
+                        let delay_ms = 1000 * u64::from(spawn_attempt);
+                        log::warn!(
+                            "[claude] spawn failed (attempt {}/8), session={}, retry in {}ms: {}",
+                            spawn_attempt,
+                            session_id,
+                            delay_ms,
+                            message
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                        continue;
+                    }
+                    log::error!(
+                        "[claude] failed to spawn after {} attempts: {}",
+                        spawn_attempt,
+                        message
+                    );
+                    crate::api::event_store::publish(session_id, tx, serde_json::json!({
+                        "type": "error",
+                        "message": format!("Failed to start Claude: {}", message)
+                    }));
+                    return StreamResult { agent_session_id: None, pid: None, result_sent: false };
+                }
+            }
+        };
+
+        let pid = child.id();
+        log::info!("[claude] process spawned, pid={}", pid);
+
+        if let Some(ref callback) = pid_callback {
+            callback(pid);
+        }
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(message.as_bytes());
+            let _ = stdin.flush();
+        }
+
+        // stderr 单独起一个线程攒起来（最多 64KB）：claude 启动即失败时真正的报错
+        // 都写在 stderr。以前只设了 Stdio::piped() 却从不读——管道没人消费，日志里
+        // 只能看到"退出码 1、0 行输出"，等于把失败原因直接扔了。
+        let stderr_holder: std::sync::Arc<std::sync::Mutex<String>> = std::sync::Arc::default();
+        let stderr_thread = {
+            let stderr = child.stderr.take().expect("stderr should be piped");
+            let holder = std::sync::Arc::clone(&stderr_holder);
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut text = String::new();
+                let _ = std::io::BufReader::new(stderr).take(64 * 1024).read_to_string(&mut text);
+                if !text.trim().is_empty() {
+                    *holder.lock().unwrap() = text.trim().to_string();
+                }
+            })
+        };
+
+        let stdout = child.stdout.take().expect("stdout should be piped");
+        let reader = std::io::BufReader::new(stdout);
+        use std::io::BufRead;
+
+        let mut agent_session_id: Option<String> = None;
+        let mut line_count = 0;
+        let mut callback_called = false;
+        // claude 的 API 级报错（system/api_error，如供应商被删后的 503）只出现在 stdout 事件流里；
+        // 重试耗尽后它常常**不发 result 终态事件**直接退出——前端就永远收不到终态，
+        // 智能开发这轮会被对账落成普通「待判定」，报错被吞。记下最后一次的报错文本，
+        // 循环结束仍无终态时用它补发 error 事件（见循环后的兜底）。
+        let mut last_api_error: Option<String> = None;
+
+        for line in reader.lines() {
+            let line = match line {
+                Ok(l) => l,
+                Err(e) => {
+                    log::error!("[claude] read error: {}", e);
+                    continue;
+                }
+            };
+            line_count += 1;
+
+            let (sid, result_sent) = streaming::process_stream_line(&line, session_id, model, tx);
+            if let Some(sid) = sid {
+                agent_session_id = Some(sid);
+            }
+            if result_sent && !callback_called {
+                callback_called = true;
+                if let Some(ref callback) = on_result_callback {
+                    log::debug!("[claude] result sent, calling on_result_callback");
+                    callback();
+                }
+            }
+            if !result_sent && line.contains("\"api_error\"") {
+                if let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) {
+                    let err = event.get("error");
+                    let text = err
+                        .and_then(|e| e.get("formatted")).and_then(|v| v.as_str())
+                        .or_else(|| err.and_then(|e| e.get("message")).and_then(|v| v.as_str()))
+                        .map(|s| s.to_string());
+                    if let Some(t) = text {
+                        last_api_error = Some(t);
+                    }
+                }
+            }
+        }
+
+        let exit_status = child.wait();
+        let exit_code = exit_status.as_ref().ok().and_then(|status| status.code());
+        let exit_hex = exit_code
+            .map(|code| format!("0x{:08X}", code as u32))
+            .unwrap_or_else(|| "n/a".to_string());
+        // 进程退出后 stderr 也到 EOF，攒下来的就是它退出的真正原因（如果有）
+        let _ = stderr_thread.join();
+        let stderr_snapshot = stderr_holder
+            .lock()
+            .map(|text| text.clone())
+            .unwrap_or_default();
+        log::info!(
+            "[claude] stream loop ended, session={}, lines={}, exit={:?}, exit_code={:?}, exit_hex={}",
+            session_id,
+            line_count,
+            exit_status,
+            exit_code,
+            exit_hex
+        );
+        if !stderr_snapshot.is_empty() {
+            log::warn!("[claude] stderr: {}", stderr_snapshot);
+        } else {
+            log::debug!("[claude] stderr empty for session={}", session_id);
+        }
+
+        // Windows/Bun 内存耗尽时会以 0xC0000409 退出，或在 stderr 打印
+        // JavaScriptCore MemoryExhaustion；这时即使已经输出过若干行，
+        // 也要给前端一个明确终态，而不是让它停在 streaming。
+        let oom_exit = exit_code.map(|code| code as u32) == Some(0xC0000409);
+        let oom = oom_exit
+            || stderr_snapshot.contains("MemoryExhaustion")
+            || stderr_snapshot.contains("memory allocation");
+
+        // 兜底终态：claude 从未发出终态事件（result/error）就退出时，补发一个 error 事件，
+        // 否则前端收不到任何终态、页面永远停在"执行中"。三类触发：
+        // 1) 流里见过 api_error（如网关 503，重试耗尽后 claude 常常不发 result 直接退）；
+        // 2) 一行 stdout 都没有就退出 = 启动即失败，真实原因在 stderr（典型：
+        //    CLAUDE_CODE_GIT_BASH_PATH 指向不存在的路径、未登录、参数不合法）；
+        // 3) 内存耗尽（含已经输出过部分内容的情况）。
+        // 正常完成（result 已发）不受影响；用户中断（taskkill）发生时通常已有输出，也不受影响。
+        if !callback_called {
+            let fallback_message: Option<String> = if let Some(err) = last_api_error {
+                Some(format!("API Error: {}", err))
+            } else if oom {
+                let detail: String = stderr_snapshot.chars().take(800).collect();
+                Some(format!(
+                    "Claude 进程内存耗尽（exit code {} / {}）。已限制并发会话；详情：{}",
+                    exit_code
+                        .map(|code| code.to_string())
+                        .unwrap_or_else(|| "unknown".to_string()),
+                    exit_hex,
+                    if detail.trim().is_empty() {
+                        "(stderr 无输出)"
+                    } else {
+                        detail.trim()
+                    }
+                ))
+            } else if line_count == 0 {
+                let detail: String = if stderr_snapshot.trim().is_empty() {
+                    "(stderr 无输出)".to_string()
+                } else {
+                    stderr_snapshot.chars().take(800).collect()
+                };
+                Some(format!(
+                    "Claude 启动即退出（exit code {} / {}）：{}",
+                    exit_code
+                        .map(|code| code.to_string())
+                        .unwrap_or_else(|| "unknown".to_string()),
+                    exit_hex,
+                    detail
+                ))
+            } else {
+                None
+            };
+
+            if let Some(message) = fallback_message {
+                log::warn!("[claude] exited without terminal event, emitting fallback error event");
+                crate::api::event_store::publish(session_id, tx, serde_json::json!({
+                    "type": "error",
+                    "message": message
+                }));
+                if let Some(ref callback) = on_result_callback {
+                    callback();
+                }
+            }
+        }
+
+        StreamResult { agent_session_id, pid: Some(pid), result_sent: false }
+    }
+}
+
 #[async_trait]
 impl AiAssistant for ClaudeAssistant {
     fn name(&self) -> &str {
@@ -532,17 +997,21 @@ impl AiAssistant for ClaudeAssistant {
         if let Some(models) = ClaudeAssistant::discover_models_from_settings() {
             return models;
         }
-        // 没有 settings.json，用 "unknown" 兜底
-        vec![
-            ModelInfo {
-                id: "unknown".to_string(),
-                name: "Unknown".to_string(),
+        // 没有 settings.json 时不再用 "unknown" 占位；探测到的 model hint 作为唯一选项，
+        // 取不到就返回空列表，前端展示「默认（CLI）」。
+        let hint = self.default_model.trim();
+        if hint.is_empty() || hint.eq_ignore_ascii_case("unknown") {
+            Vec::new()
+        } else {
+            vec![ModelInfo {
+                id: hint.to_string(),
+                name: hint.to_string(),
                 provider: "anthropic".to_string(),
                 max_tokens: None,
                 supports_streaming: true,
                 supports_tools: true,
-            },
-        ]
+            }]
+        }
     }
 
     async fn execute_once(&self, system_prompt: &str, user_prompt: &str, cwd: &str, model: Option<&str>) -> Result<String, String> {
@@ -561,36 +1030,20 @@ impl AiAssistant for ClaudeAssistant {
             return Err("working directory does not exist".to_string());
         }
         let selected_model = model.filter(|value| !value.trim().is_empty()).unwrap_or(&self.default_model).to_string();
-        let git_bash = self.git_bash_path.clone();
-        let claude_cmd = self.claude_cmd.clone();
-        let mcp_flags = self.mcp_flags();
+        let model_arg = self.pass_model_arg(&selected_model);
+        let runtime = self.runtime()?;
         tokio::task::spawn_blocking(move || {
-            let mut args: Vec<&str> = vec![
-                "--print", "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions",
+            let mut args: Vec<String> = vec![
+                "--print".to_string(), "--output-format".to_string(), "stream-json".to_string(),
+                "--verbose".to_string(), "--permission-mode".to_string(), "bypassPermissions".to_string(),
             ];
-            // 空/unknown 不传 --model（交给 claude 自己的 settings.json 默认值）
-            if let Some(model_value) = claude_model_arg(&selected_model) {
-                args.push("--model");
+            // 空/unknown/默认模型不传 --model（交给 claude 自己的 settings.json）
+            if let Some(model_value) = model_arg {
+                args.push("--model".to_string());
                 args.push(model_value);
             }
-            args.extend(mcp_flags.iter().map(|value| value.as_str()));
-            let mut cmd = if claude_cmd.starts_with("node:") {
-                let mut command = Command::new("node");
-                command.arg(&claude_cmd[5..]);
-                command
-            } else if claude_cmd.ends_with(".cmd") && cfg!(target_os = "windows") {
-                let mut command = Command::new("cmd.exe");
-                command.arg("/C").arg(&claude_cmd);
-                command
-            } else {
-                Command::new(&claude_cmd)
-            };
-            cmd.args(args).current_dir(&cwd);
-            // 只有确实找到真实路径才设 CLAUDE_CODE_GIT_BASH_PATH，否则留给 claude 自己探测
-            // （设一个不存在的路径——以前退回字面量 "bash"——会让 claude 启动即失败）
-            if let Some(git_bash) = &git_bash {
-                cmd.env("CLAUDE_CODE_GIT_BASH_PATH", git_bash);
-            }
+            let mut cmd = build_claude_command(&runtime, CommandPurpose::Dev, &cwd, &args, &[])
+                .map_err(|error| format!("failed to build Claude command: {}", error))?;
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -699,9 +1152,8 @@ impl AiAssistant for ClaudeAssistant {
         let cwd = session.cwd.clone();
         let model = session.model.clone();
         let message = message.to_string();
-        let git_bash = self.git_bash_path.clone();
-        let claude_cmd = self.claude_cmd.clone();
-        let mcp_flags = self.mcp_flags();
+        let model_arg = self.pass_model_arg(&model);
+        let runtime = self.runtime()?;
 
         let result = tokio::task::spawn_blocking(move || {
             let mut args: Vec<String> = vec![
@@ -711,19 +1163,15 @@ impl AiAssistant for ClaudeAssistant {
                 "--permission-mode".to_string(),
                 "bypassPermissions".to_string(),
             ];
-            // 空/unknown 不传 --model（交给 claude 自己的 settings.json 默认值）
-            if let Some(model_value) = claude_model_arg(&model) {
+            // 空/unknown/默认模型不传 --model（交给 claude 自己的 settings.json）
+            if let Some(model_value) = model_arg {
                 args.push("--model".to_string());
-                args.push(model_value.to_string());
+                args.push(model_value);
             }
-            args.extend(mcp_flags);
 
-            let mut cmd = Command::new(&claude_cmd);
-            cmd.args(&args).current_dir(&cwd);
-            // 只有确实找到真实路径才设 CLAUDE_CODE_GIT_BASH_PATH，否则留给 claude 自己探测
-            if let Some(git_bash) = &git_bash {
-                cmd.env("CLAUDE_CODE_GIT_BASH_PATH", git_bash);
-            }
+            let cwd_path = std::path::Path::new(&cwd);
+            let mut cmd = build_claude_command(&runtime, CommandPurpose::Chat, cwd_path, &args, &[])
+                .map_err(|error| format!("Failed to build Claude command: {}", error))?;
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -776,9 +1224,11 @@ impl AiAssistant for ClaudeAssistant {
         let message = message.to_string();
         let cwd = session.cwd.clone();
         let model = session.model.clone();
-        let git_bash = self.git_bash_path.clone();
-        let claude_cmd = self.claude_cmd.clone();
-        let mcp_flags = self.mcp_flags();
+        let model_arg = self.pass_model_arg(&model);
+        let runtime = match self.runtime() {
+            Ok(runtime) => runtime,
+            Err(error) => return Err(error),
+        };
 
         callback(AiEvent {
             event_type: "start".to_string(),
@@ -797,19 +1247,25 @@ impl AiAssistant for ClaudeAssistant {
                 "--permission-mode".to_string(),
                 "bypassPermissions".to_string(),
             ];
-            // 空/unknown 不传 --model（交给 claude 自己的 settings.json 默认值）
-            if let Some(model_value) = claude_model_arg(&model) {
+            // 空/unknown/默认模型不传 --model（交给 claude 自己的 settings.json）
+            if let Some(model_value) = model_arg {
                 args.push("--model".to_string());
-                args.push(model_value.to_string());
+                args.push(model_value);
             }
-            args.extend(mcp_flags);
 
-            let mut cmd = Command::new(&claude_cmd);
-            cmd.args(&args).current_dir(&cwd);
-            // 只有确实找到真实路径才设 CLAUDE_CODE_GIT_BASH_PATH，否则留给 claude 自己探测
-            if let Some(git_bash) = &git_bash {
-                cmd.env("CLAUDE_CODE_GIT_BASH_PATH", git_bash);
-            }
+            let cwd_path = std::path::Path::new(&cwd);
+            let mut cmd = match build_claude_command(&runtime, CommandPurpose::Chat, cwd_path, &args, &[]) {
+                Ok(cmd) => cmd,
+                Err(error) => {
+                    callback(AiEvent {
+                        event_type: "error".to_string(),
+                        data: AiEventData::Error {
+                            message: format!("Failed to build Claude command: {}", error),
+                        },
+                    });
+                    return;
+                }
+            };
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -969,6 +1425,14 @@ impl AiAssistant for ClaudeAssistant {
 
     fn delete_session(&self, session_id: &str) {
         self.sessions.write().unwrap().remove(session_id);
+        if let Some(process) = self
+            .processes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id)
+        {
+            Self::kill_process(&process);
+        }
     }
 
     fn stream_session(
@@ -982,203 +1446,62 @@ impl AiAssistant for ClaudeAssistant {
         pid_callback: Option<Box<dyn Fn(u32) + Send>>,
         on_result_callback: Option<Box<dyn Fn() + Send>>,
     ) -> StreamResult {
-        log::info!("[claude] stream_session: session={}, model={}, resume={:?}", session_id, model, existing_agent_session_id);
-
-        let mut args: Vec<String> = vec![
-            "--print".to_string(),
-            "--output-format".to_string(),
-            "stream-json".to_string(),
-            "--verbose".to_string(),
-            "--permission-mode".to_string(),
-            "bypassPermissions".to_string(),
-        ];
-        // 空/unknown 不传 --model（交给 claude 自己的 settings.json 默认值）
-        if let Some(model_value) = claude_model_arg(model) {
-            args.push("--model".to_string());
-            args.push(model_value.to_string());
+        let supports_stream_input = self
+            .runtime()
+            .map(|runtime| runtime.capabilities.stream_json_input)
+            .unwrap_or(false);
+        if self.persistent_mode_enabled() && supports_stream_input {
+            self.stream_session_persistent(
+                session_id,
+                cwd,
+                model,
+                message,
+                tx,
+                existing_agent_session_id,
+                pid_callback,
+                on_result_callback,
+            )
+        } else {
+            log::info!(
+                "[claude-proc] fallback to oneshot session={}, persistent={}, stream_input={}",
+                session_id,
+                self.persistent_mode_enabled(),
+                supports_stream_input
+            );
+            self.stream_session_oneshot(
+                session_id,
+                cwd,
+                model,
+                message,
+                tx,
+                existing_agent_session_id,
+                pid_callback,
+                on_result_callback,
+            )
         }
-
-        if let Some(resume_id) = existing_agent_session_id {
-            args.push("--resume".to_string());
-            args.push(resume_id.to_string());
-        }
-
-        args.extend(self.mcp_flags());
-
-        let mut cmd = self.create_claude_command();
-        cmd.args(&args).current_dir(cwd);
-        // 只有确实找到真实路径才设 CLAUDE_CODE_GIT_BASH_PATH，否则留给 claude 自己探测
-        if let Some(git_bash) = &self.git_bash_path {
-            cmd.env("CLAUDE_CODE_GIT_BASH_PATH", git_bash);
-        }
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                log::error!("[claude] failed to spawn: {}", e);
-                streaming::send_event(tx, serde_json::json!({
-                    "type": "error",
-                    "message": format!("Failed to start Claude: {}", e)
-                }));
-                return StreamResult { agent_session_id: None, pid: None, result_sent: false };
-            }
-        };
-
-        let pid = child.id();
-        log::info!("[claude] process spawned, pid={}", pid);
-
-        if let Some(ref callback) = pid_callback {
-            callback(pid);
-        }
-
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(message.as_bytes());
-            let _ = stdin.flush();
-        }
-
-        // stderr 单独起一个线程攒起来（最多 64KB）：claude 启动即失败时真正的报错
-        // 都写在 stderr。以前只设了 Stdio::piped() 却从不读——管道没人消费，日志里
-        // 只能看到"退出码 1、0 行输出"，等于把失败原因直接扔了。
-        let stderr_holder: std::sync::Arc<std::sync::Mutex<String>> = std::sync::Arc::default();
-        let stderr_thread = {
-            let stderr = child.stderr.take().expect("stderr should be piped");
-            let holder = std::sync::Arc::clone(&stderr_holder);
-            std::thread::spawn(move || {
-                use std::io::Read;
-                let mut text = String::new();
-                let _ = std::io::BufReader::new(stderr).take(64 * 1024).read_to_string(&mut text);
-                if !text.trim().is_empty() {
-                    *holder.lock().unwrap() = text.trim().to_string();
-                }
-            })
-        };
-
-        let stdout = child.stdout.take().expect("stdout should be piped");
-        let reader = std::io::BufReader::new(stdout);
-        use std::io::BufRead;
-
-        let mut agent_session_id: Option<String> = None;
-        let mut line_count = 0;
-        let mut callback_called = false;
-        // claude 的 API 级报错（system/api_error，如供应商被删后的 503）只出现在 stdout 事件流里；
-        // 重试耗尽后它常常**不发 result 终态事件**直接退出——前端就永远收不到终态，
-        // 智能开发这轮会被对账落成普通「待判定」，报错被吞。记下最后一次的报错文本，
-        // 循环结束仍无终态时用它补发 error 事件（见循环后的兜底）。
-        let mut last_api_error: Option<String> = None;
-
-        for line in reader.lines() {
-            let line = match line {
-                Ok(l) => l,
-                Err(e) => {
-                    log::error!("[claude] read error: {}", e);
-                    continue;
-                }
-            };
-            line_count += 1;
-
-            let (sid, result_sent) = streaming::process_stream_line(&line, session_id, model, tx);
-            if let Some(sid) = sid {
-                agent_session_id = Some(sid);
-            }
-            if result_sent && !callback_called {
-                callback_called = true;
-                if let Some(ref callback) = on_result_callback {
-                    log::debug!("[claude] result sent, calling on_result_callback");
-                    callback();
-                }
-            }
-            if !result_sent && line.contains("\"api_error\"") {
-                if let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) {
-                    let err = event.get("error");
-                    let text = err
-                        .and_then(|e| e.get("formatted")).and_then(|v| v.as_str())
-                        .or_else(|| err.and_then(|e| e.get("message")).and_then(|v| v.as_str()))
-                        .map(|s| s.to_string());
-                    if let Some(t) = text {
-                        last_api_error = Some(t);
-                    }
-                }
-            }
-        }
-
-        let exit_status = child.wait();
-        // 进程退出后 stderr 也到 EOF，攒下来的就是它退出的真正原因（如果有）
-        let _ = stderr_thread.join();
-        log::info!("[claude] stream loop ended, {} lines, exit={:?}", line_count, exit_status);
-        if let Ok(stderr_text) = stderr_holder.lock() {
-            if !stderr_text.is_empty() {
-                log::warn!("[claude] stderr: {}", *stderr_text);
-            }
-        }
-
-        // 兜底终态：claude 从未发出终态事件（result/error）就退出时，补发一个 error 事件，
-        // 否则前端收不到任何终态、页面永远停在"执行中"。两类触发：
-        // 1) 流里见过 api_error（如网关 503，重试耗尽后 claude 常常不发 result 直接退）；
-        // 2) 一行 stdout 都没有就退出 = 启动即失败，真实原因在 stderr（典型：
-        //    CLAUDE_CODE_GIT_BASH_PATH 指向不存在的路径、未登录、参数不合法）。
-        //    以前这种情况日志只剩"退出码 1、0 行"，前端则表现为彻底没反应。
-        // 正常完成（result 已发）不受影响；用户中断（taskkill）发生时通常已有输出，也不受影响。
-        if !callback_called {
-            let fallback_message: Option<String> = if let Some(err) = last_api_error {
-                Some(format!("API Error: {}", err))
-            } else if line_count == 0 {
-                let exit_code = exit_status
-                    .as_ref()
-                    .ok()
-                    .and_then(|status| status.code())
-                    .map(|code| code.to_string())
-                    .unwrap_or_else(|| "unknown".to_string());
-                let stderr_text = match stderr_holder.lock() {
-                    Ok(text) if !text.is_empty() => text.clone(),
-                    _ => "(stderr 无输出)".to_string(),
-                };
-                Some(format!("Claude 启动即退出（exit code {}）：{}", exit_code, stderr_text))
-            } else {
-                None
-            };
-
-            if let Some(message) = fallback_message {
-                log::warn!("[claude] exited without terminal event, emitting fallback error event");
-                streaming::send_event(tx, serde_json::json!({
-                    "type": "error",
-                    "message": message
-                }));
-                if let Some(ref callback) = on_result_callback {
-                    callback();
-                }
-            }
-        }
-
-        StreamResult { agent_session_id, pid: Some(pid), result_sent: false }
     }
-
     async fn is_available(&self) -> bool {
-        let mut cmd = self.create_claude_command();
-        cmd.args(&["--version"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        tokio::task::spawn_blocking(move || {
-            cmd.output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-        })
-        .await
-        .unwrap_or(false)
+        self.runtime_cache.get_or_detect().is_ok()
     }
 
     async fn version(&self) -> Option<String> {
-        let mut cmd = self.create_claude_command();
-        cmd.args(&["--version"]);
-        tokio::task::spawn_blocking(move || {
-            cmd.output()
-                .ok()
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .map(|v| v.trim().to_string())
-        })
-        .await
-        .unwrap_or(None)
+        self.runtime_cache
+            .get_or_detect()
+            .ok()
+            .map(|runtime| runtime.version_output)
+    }
+}
+
+impl Drop for ClaudeAssistant {
+    fn drop(&mut self) {
+        let processes = self
+            .processes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .collect::<Vec<_>>();
+        for (_, process) in processes {
+            Self::kill_process(&process);
+        }
     }
 }

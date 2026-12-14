@@ -77,68 +77,6 @@ pub fn read_installpatch(zip_path: &Path) -> Result<Vec<super::mapping::CopyRule
     Ok(rules)
 }
 
-pub struct JarIndex {
-    app_root: PathBuf,
-    classes: Option<HashMap<String, String>>,
-}
-
-impl JarIndex {
-    pub fn new(app_root: &Path) -> Self {
-        Self {
-            app_root: app_root.to_path_buf(),
-            classes: None,
-        }
-    }
-
-    fn build(&self) -> HashMap<String, String> {
-        let mut classes = HashMap::new();
-        let lib = self.app_root.join("WEB-INF").join("lib");
-        let Ok(entries) = fs::read_dir(&lib) else {
-            return classes;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path
-                .extension()
-                .and_then(|v| v.to_str())
-                .map(|v| v.eq_ignore_ascii_case("jar"))
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let Ok(file) = File::open(&path) else {
-                continue;
-            };
-            let Ok(mut archive) = ZipArchive::new(file) else {
-                continue;
-            };
-            let jar_name = entry.file_name().to_string_lossy().to_string();
-            for i in 0..archive.len() {
-                let Ok(item) = archive.by_index(i) else {
-                    continue;
-                };
-                let name = decode_entry_name(&item).replace('\\', "/");
-                if name.ends_with(".class") {
-                    classes.entry(name).or_insert_with(|| jar_name.clone());
-                }
-            }
-        }
-        classes
-    }
-
-    pub fn find_for_rel(&mut self, rel: &str) -> Option<String> {
-        let marker = "WEB-INF/classes/";
-        let index = rel.find(marker)?;
-        let class_rel = &rel[index + marker.len()..];
-        if self.classes.is_none() {
-            self.classes = Some(self.build());
-        }
-        self.classes
-            .as_ref()
-            .and_then(|classes| classes.get(class_rel).cloned())
-    }
-}
-
 fn copy_entry_to<R: Read + ?Sized>(entry: &mut ZipFile<'_, R>, target: &Path) -> Result<()> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)
@@ -150,13 +88,12 @@ fn copy_entry_to<R: Read + ?Sized>(entry: &mut ZipFile<'_, R>, target: &Path) ->
     Ok(())
 }
 
-/// 扫描一个补丁包，完成路径映射、冲突检测、class/jar 同名检测，并把待部署文件抽取到 staging/payload。
+/// 扫描一个补丁包，完成路径映射、冲突检测，并把待部署文件抽取到 staging/payload。
 pub fn scan_archive(
     zip_path: &Path,
     archive_name: &str,
     mapper: &Mapper,
     staging_dir: &Path,
-    jar_index: &mut JarIndex,
     seen_targets: &mut HashMap<String, String>,
 ) -> Result<ArchivePlan> {
     let file =
@@ -319,7 +256,6 @@ pub fn scan_archive(
                     continue;
                 }
 
-                let shadow = jar_index.find_for_rel(&rel);
                 let target_exists = abs.is_file();
                 let target_sha = if target_exists {
                     match sha256_file(&abs) {
@@ -335,7 +271,7 @@ pub fn scan_archive(
                                 size: entry.size(),
                                 sha256: None,
                                 target_sha256: None,
-                                shadow_jar: shadow,
+                                shadow_jar: None,
                                 error: Some(format!("读取目标文件失败：{error}")),
                             });
                             continue;
@@ -357,7 +293,7 @@ pub fn scan_archive(
                         size: entry.size(),
                         sha256: None,
                         target_sha256: None,
-                        shadow_jar: shadow,
+                        shadow_jar: None,
                         error: Some(format!("解压失败：{error}")),
                     });
                     continue;
@@ -374,7 +310,7 @@ pub fn scan_archive(
                     size: entry.size(),
                     sha256: sha,
                     target_sha256: target_sha,
-                    shadow_jar: shadow,
+                    shadow_jar: None,
                     error: None,
                 });
             }

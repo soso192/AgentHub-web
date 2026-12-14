@@ -1,6 +1,6 @@
 [package]
 name = "cc-web"
-version = "1.0.14"
+version = "1.0.15"
 edition = "2021"
 description = "Claude Code Web Interface - A web-based UI for Claude Code CLI"
 
@@ -35,6 +35,8 @@ sha2 = "0.10"
 # 补丁部署工具：installpatch.xml 解析与错误上下文
 anyhow = "1"
 roxmltree = "0.20"
+# 代码审查报告导出（.xlsx）
+rust_xlsxwriter = "0.79"
 # 接口录制：CDP 走 WebSocket。optional——只在 implCon feature 下编译（开发版 exe 不含）
 tokio-tungstenite = { version = "0.26", optional = true }
 
