@@ -33,6 +33,11 @@ export interface ChatPanelProps {
   showHeader?: boolean;
   onSessionCreated?: (id: string) => void;
   className?: string;
+  /** 空会话欢迎语（专用助手用）；不传沿用通用文案。 */
+  emptyTitle?: string;
+  emptyDescription?: string;
+  suggestions?: string[];
+  placeholder?: string;
 }
 
 export function ChatPanel({
@@ -41,6 +46,10 @@ export function ChatPanel({
   showHeader = true,
   onSessionCreated,
   className,
+  emptyTitle,
+  emptyDescription,
+  suggestions,
+  placeholder,
 }: ChatPanelProps) {
   const toast = useToast();
   const view = useChatStore((state) => (sessionId ? state.views[sessionId] : undefined));
@@ -477,6 +486,9 @@ export function ChatPanel({
           view={view}
           compact={compact}
           displayUserPrompt={displayUserPrompt}
+          emptyTitle={emptyTitle}
+          emptyDescription={emptyDescription}
+          suggestions={suggestions}
           onSuggestion={(text) => {
             void handleSend(text, []);
           }}
@@ -491,7 +503,7 @@ export function ChatPanel({
           queue={view.queue}
           onRemoveQueue={(index) => removeQueued(sessionId, index)}
           onClearQueue={() => clearQueue(sessionId)}
-          placeholder="输入消息…"
+          placeholder={placeholder || '输入消息…'}
           compact={compact}
           actions={composerActions}
           footerLeft={

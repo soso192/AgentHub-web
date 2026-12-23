@@ -4,6 +4,7 @@ import type { Message } from '../../lib/types';
 import { assistantLabel, cn, formatTime } from '../../lib/utils';
 import { Markdown } from '../Markdown';
 import { ContentBlocks } from './ContentBlocks';
+import { YearEndRichText, type SubmittedYearEndValues } from './YearEndRichText';
 
 function CopyButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
@@ -28,11 +29,15 @@ export function MessageItem({
   assistant,
   streaming = false,
   turnId,
+  sessionId,
+  formReply,
 }: {
   message: Message;
   assistant?: string;
   streaming?: boolean;
   turnId?: string;
+  sessionId?: string;
+  formReply?: SubmittedYearEndValues | null;
 }) {
   const isUser = message.role === 'user';
   const isSystem = message.role === 'system';
@@ -85,9 +90,19 @@ export function MessageItem({
         </div>
         <div className={cn('min-w-0 text-ink', streaming && 'pb-1')}>
           {hasBlocks ? (
-            <ContentBlocks blocks={message.content_blocks!} streaming={streaming} />
+            <ContentBlocks
+              blocks={message.content_blocks!}
+              streaming={streaming}
+              sessionId={sessionId}
+              submittedValues={formReply}
+            />
           ) : (
-            <Markdown text={message.content} streaming={streaming} />
+            <YearEndRichText
+              text={message.content}
+              streaming={streaming}
+              sessionId={sessionId}
+              submittedValues={formReply}
+            />
           )}
         </div>
       </div>
@@ -100,11 +115,13 @@ export function StreamingMessage({
   assistant,
   error,
   streaming = true,
+  sessionId,
 }: {
   blocks: import('../../lib/types').ContentBlock[];
   assistant?: string;
   error?: string;
   streaming?: boolean;
+  sessionId?: string;
 }) {
   return (
     <div className="flex gap-2.5 px-1 py-1.5">
@@ -124,7 +141,7 @@ export function StreamingMessage({
           ) : null}
         </div>
         {blocks.length ? (
-          <ContentBlocks blocks={blocks} streaming={streaming} />
+          <ContentBlocks blocks={blocks} streaming={streaming} sessionId={sessionId} />
         ) : streaming ? (
           <div className="flex items-center gap-1.5 py-1 text-[13px] text-ink-3">
             <span className="typing-dots inline-flex items-center gap-1">

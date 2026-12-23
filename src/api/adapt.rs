@@ -374,6 +374,7 @@ pub async fn start(data: actix_web::web::Data<AppState>, body: actix_web::web::J
             agent_session_id: None,
             history_already_sent: false,
             artifact_dir: None,
+            profile: None,
         };
         data.sessions.write().unwrap().insert(session_id.clone(), session);
     }

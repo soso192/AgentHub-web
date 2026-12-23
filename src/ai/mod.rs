@@ -8,6 +8,7 @@ pub mod codex;
 pub mod pi;
 pub mod streaming;
 pub mod types;
+pub mod year_end;
 
 use async_trait::async_trait;
 use tokio::sync::broadcast;
@@ -70,6 +71,33 @@ pub trait AiAssistant: Send + Sync {
         _on_result_callback: Option<Box<dyn Fn() + Send>>,
     ) -> StreamResult {
         StreamResult { agent_session_id: None, pid: None, result_sent: false }
+    }
+
+    /// 带助手画像（如 year_end）的流式入口。
+    /// 默认实现忽略画像，直接走普通 `stream_session`；Claude 用它注入
+    /// 专用 system prompt 与 MCP 配置。
+    fn stream_session_profiled(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        model: &str,
+        message: &str,
+        tx: Option<&broadcast::Sender<String>>,
+        agent_session_id: Option<&str>,
+        pid_callback: Option<Box<dyn Fn(u32) + Send>>,
+        on_result_callback: Option<Box<dyn Fn() + Send>>,
+        _profile: Option<&str>,
+    ) -> StreamResult {
+        self.stream_session(
+            session_id,
+            cwd,
+            model,
+            message,
+            tx,
+            agent_session_id,
+            pid_callback,
+            on_result_callback,
+        )
     }
 
     /// Check if the assistant is available (e.g., CLI is installed)

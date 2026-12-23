@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
+  BookOpen,
   Download,
   KeyRound,
   LogOut,
@@ -36,6 +37,7 @@ import { NodeTab } from '../components/patches/NodeTab';
 import { FbipGraphTab } from '../components/patches/FbipGraphTab';
 import { PatchDeployTab } from '../components/patches/PatchDeployTab';
 import { CodeReviewTab } from '../components/patches/CodeReviewTab';
+import { YearEndAssistantTab } from '../components/chat/YearEndAssistantTab';
 import type { PatchRow } from '../lib/types';
 import {
   buildDevTabs,
@@ -217,10 +219,17 @@ export function PatchCenterPage() {
   // 未登录时保留单一入口；登录后把主页面顶部的页签全部搬到左侧「工作台」。
   const guestNav: NavItem[] = [
     {
+      key: 'yearend',
+      label: '年结助手',
+      icon: <BookOpen size={15} />,
+      active: activeTab?.key === 'yearend',
+      onClick: () => switchTab('yearend'),
+    },
+    {
       key: 'dev',
       label: '智能开发',
       icon: <Wand2 size={15} />,
-      active: true,
+      active: activeTab?.key !== 'yearend',
     },
   ];
 
@@ -243,6 +252,13 @@ export function PatchCenterPage() {
   }
 
   if (!user) {
+    if (activeTab?.key === 'yearend') {
+      return (
+        <AppShell nav={guestNav} showSessions showFiles={false}>
+          <YearEndAssistantTab />
+        </AppShell>
+      );
+    }
     return (
       <AppShell nav={guestNav} showSessions showFiles={false}>
         <div className="flex flex-1 items-center justify-center p-6">
@@ -365,11 +381,14 @@ export function PatchCenterPage() {
 
       <div
         className={
-          activeTab?.key === 'codesearch' || activeTab?.key === 'fbipgraph'
-            ? 'flex min-h-0 flex-1 flex-col p-3'
-            : 'scroll-area min-h-0 flex-1 p-3'
+          activeTab?.key === 'yearend'
+            ? 'flex min-h-0 flex-1 flex-col'
+            : activeTab?.key === 'codesearch' || activeTab?.key === 'fbipgraph'
+              ? 'flex min-h-0 flex-1 flex-col p-3'
+              : 'scroll-area min-h-0 flex-1 p-3'
         }
       >
+        {activeTab?.key === 'yearend' && <YearEndAssistantTab />}
         {activeTab?.key === 'node' && <NodeTab edition={edition} />}
         {activeTab?.key === 'search' && (
           <SearchTab

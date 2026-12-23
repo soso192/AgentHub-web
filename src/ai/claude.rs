@@ -53,6 +53,7 @@ struct ClaudeProcess {
     pid: u32,
     cwd: String,
     model: String,
+    profile: Option<String>,
     turns: u64,
     last_used: std::time::Instant,
 }
@@ -101,6 +102,25 @@ impl ClaudeAssistant {
         self.runtime_cache.get_or_detect().map_err(|error| {
             format!("{}（建议：{}）", error.message, error.remediation)
         })
+    }
+
+    /// 专用助手画像（如年结助手）的附加启动参数：
+    /// 追加 system prompt，并注入对应的 MCP 配置（保留全局/项目 MCP）。
+    fn append_profile_flags(&self, args: &mut Vec<String>, profile: Option<&str>) {
+        if profile != Some(super::year_end::PROFILE) {
+            return;
+        }
+        args.push("--append-system-prompt".to_string());
+        args.push(super::year_end::system_prompt().to_string());
+        match super::year_end::ensure_mcp_config() {
+            Ok(path) => {
+                args.push("--mcp-config".to_string());
+                args.push(path.to_string_lossy().to_string());
+            }
+            Err(error) => {
+                log::warn!("[claude] year-end MCP config unavailable: {}", error);
+            }
+        }
     }
 
     /// 默认模型已经在 Claude Code 的 settings.json 里，不再重复传 `--model`。
@@ -311,6 +331,7 @@ impl ClaudeAssistant {
         cwd: &str,
         model: &str,
         resume: Option<&str>,
+        profile: Option<&str>,
     ) -> Result<Arc<Mutex<ClaudeProcess>>, String> {
         let runtime = self.runtime()?;
         let mut args: Vec<String> = vec![
@@ -332,12 +353,14 @@ impl ClaudeAssistant {
             args.push("--resume".to_string());
             args.push(resume_id.to_string());
         }
+        self.append_profile_flags(&mut args, profile);
 
         log::info!(
-            "[claude-proc] spawn session={}, cwd={}, resume={:?}, args={:?}",
+            "[claude-proc] spawn session={}, cwd={}, resume={:?}, profile={:?}, args={:?}",
             session_id,
             cwd,
             resume,
+            profile,
             args
         );
 
@@ -422,6 +445,7 @@ impl ClaudeAssistant {
             pid,
             cwd: cwd.to_string(),
             model: model.to_string(),
+            profile: profile.map(str::to_string),
             turns: 0,
             last_used: std::time::Instant::now(),
         })))
@@ -437,6 +461,7 @@ impl ClaudeAssistant {
         existing_agent_session_id: Option<&str>,
         pid_callback: Option<Box<dyn Fn(u32) + Send>>,
         on_result_callback: Option<Box<dyn Fn() + Send>>,
+        profile: Option<&str>,
     ) -> StreamResult {
         log::info!(
             "[claude-proc] turn_start session={}, resume={:?}, prompt_chars={}",
@@ -453,7 +478,11 @@ impl ClaudeAssistant {
             if let Some(current) = processes.get(session_id) {
                 if let Ok(mut process) = current.lock() {
                     let alive = process.child.try_wait().ok().flatten().is_none();
-                    if !alive || process.cwd != cwd || process.model != model {
+                    if !alive
+                        || process.cwd != cwd
+                        || process.model != model
+                        || process.profile.as_deref() != profile
+                    {
                         replace = true;
                     }
                 } else {
@@ -472,7 +501,13 @@ impl ClaudeAssistant {
             current
         } else {
             let spawned =
-                match self.spawn_persistent_process(session_id, cwd, model, existing_agent_session_id) {
+                match self.spawn_persistent_process(
+                    session_id,
+                    cwd,
+                    model,
+                    existing_agent_session_id,
+                    profile,
+                ) {
                     Ok(process) => process,
                     Err(error) => {
                         log::error!("[claude-proc] spawn failed session={}: {}", session_id, error);
@@ -707,6 +742,7 @@ impl ClaudeAssistant {
         existing_agent_session_id: Option<&str>,
         pid_callback: Option<Box<dyn Fn(u32) + Send>>,
         on_result_callback: Option<Box<dyn Fn() + Send>>,
+        profile: Option<&str>,
     ) -> StreamResult {
         log::info!("[claude] stream_session: session={}, model={}, resume={:?}", session_id, model, existing_agent_session_id);
 
@@ -728,6 +764,7 @@ impl ClaudeAssistant {
             args.push("--resume".to_string());
             args.push(resume_id.to_string());
         }
+        self.append_profile_flags(&mut args, profile);
 
         let runtime = match self.runtime() {
             Ok(runtime) => runtime,
@@ -1446,6 +1483,31 @@ impl AiAssistant for ClaudeAssistant {
         pid_callback: Option<Box<dyn Fn(u32) + Send>>,
         on_result_callback: Option<Box<dyn Fn() + Send>>,
     ) -> StreamResult {
+        self.stream_session_profiled(
+            session_id,
+            cwd,
+            model,
+            message,
+            tx,
+            existing_agent_session_id,
+            pid_callback,
+            on_result_callback,
+            None,
+        )
+    }
+
+    fn stream_session_profiled(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        model: &str,
+        message: &str,
+        tx: Option<&broadcast::Sender<String>>,
+        existing_agent_session_id: Option<&str>,
+        pid_callback: Option<Box<dyn Fn(u32) + Send>>,
+        on_result_callback: Option<Box<dyn Fn() + Send>>,
+        profile: Option<&str>,
+    ) -> StreamResult {
         let supports_stream_input = self
             .runtime()
             .map(|runtime| runtime.capabilities.stream_json_input)
@@ -1460,13 +1522,15 @@ impl AiAssistant for ClaudeAssistant {
                 existing_agent_session_id,
                 pid_callback,
                 on_result_callback,
+                profile,
             )
         } else {
             log::info!(
-                "[claude-proc] fallback to oneshot session={}, persistent={}, stream_input={}",
+                "[claude-proc] fallback to oneshot session={}, persistent={}, stream_input={}, profile={:?}",
                 session_id,
                 self.persistent_mode_enabled(),
-                supports_stream_input
+                supports_stream_input,
+                profile
             );
             self.stream_session_oneshot(
                 session_id,
@@ -1477,6 +1541,7 @@ impl AiAssistant for ClaudeAssistant {
                 existing_agent_session_id,
                 pid_callback,
                 on_result_callback,
+                profile,
             )
         }
     }

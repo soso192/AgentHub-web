@@ -28,6 +28,10 @@ pub struct Session {
     /// 导入会话的产物目录（打开产物所在位置用）；普通任务仍按 node_run/workflow 推导。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_dir: Option<String>,
+    /// 专用助手画像（如 year_end 年结助手）；普通会话为空。
+    /// 决定启动 Claude 时是否附加专用 system prompt / MCP 配置。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

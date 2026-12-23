@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
+  BookOpen,
   KeyRound,
   LogIn,
   LogOut,
@@ -24,6 +25,7 @@ import { ProjectEnvTab } from '../components/patches/ProjectEnvTab';
 import { SearchTab } from '../components/patches/SearchTab';
 import { NodeTab } from '../components/patches/NodeTab';
 import { NodePromptsPanel } from '../components/patches/NodePromptsPanel';
+import { YearEndAssistantTab } from '../components/chat/YearEndAssistantTab';
 import { PatchDeployTab } from '../components/patches/PatchDeployTab';
 import { Button } from '../components/ui';
 import { useToast } from '../components/ui/toast';
@@ -31,10 +33,11 @@ import { useAppStore } from '../store/app';
 import { useAuthStore } from '../store/auth';
 import { useChatStore } from '../store/chat';
 
-type View = 'chat' | 'runs' | 'patch' | 'env' | 'deploy' | 'prompts';
+type View = 'chat' | 'runs' | 'patch' | 'env' | 'deploy' | 'prompts' | 'yearend';
 
 const VIEW_TITLES: Record<View, string> = {
   chat: '智能开发',
+  yearend: '年结助手',
   runs: '排查记录',
   patch: '补丁检索',
   env: '项目环境',
@@ -55,7 +58,7 @@ export function NoviceShell({ initialView }: { initialView?: string }) {
   const [newSessionOpen, setNewSessionOpen] = useState(false);
 
   const view = (searchParams.get('view') as View) || (initialView as View) || 'chat';
-  const safeView: View = ['chat', 'runs', 'patch', 'env', 'deploy', 'prompts'].includes(view)
+  const safeView: View = ['chat', 'yearend', 'runs', 'patch', 'env', 'deploy', 'prompts'].includes(view)
     ? view
     : 'chat';
   const loggedIn = Boolean(user) || hasAuthSession();
@@ -93,7 +96,7 @@ export function NoviceShell({ initialView }: { initialView?: string }) {
 
   // 未登录时只能使用聊天；补丁检索/环境变量/排查记录需要登录
   useEffect(() => {
-    if (!loggedIn && safeView !== 'chat') {
+    if (!loggedIn && safeView !== 'chat' && safeView !== 'yearend') {
       const next = `/?view=${safeView}`;
       navigate(`/login?next=${encodeURIComponent(next)}`, { replace: true });
     }
@@ -114,6 +117,13 @@ export function NoviceShell({ initialView }: { initialView?: string }) {
   // 实施版左侧菜单：补丁检索、补丁部署、智能开发
   const nav: NavItem[] = useMemo(
     () => [
+      {
+        key: 'yearend',
+        label: '年结助手',
+        icon: <BookOpen size={15} />,
+        active: safeView === 'yearend',
+        onClick: () => setView('yearend'),
+      },
       {
         key: 'patch',
         label: '补丁检索',
@@ -226,6 +236,12 @@ export function NoviceShell({ initialView }: { initialView?: string }) {
           </Button>
         )}
       </div>
+
+      {safeView === 'yearend' && (
+        <div className="flex min-h-0 flex-1 flex-col">
+          <YearEndAssistantTab />
+        </div>
+      )}
 
       {safeView === 'chat' && (
         <div className="flex min-h-0 flex-1 flex-col">

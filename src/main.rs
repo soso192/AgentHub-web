@@ -701,6 +701,15 @@ async fn main() -> std::io::Result<()> {
                 "/api/chat/attachment",
                 web::post().to(api::node_runs::save_chat_attachment),
             )
+            // 年结助手：单一会话 + 年结知识库 MCP（开发版/实施版共用）
+            .route(
+                "/api/year-end/session",
+                web::get().to(api::year_end::get_session),
+            )
+            .route(
+                "/api/year-end/reset",
+                web::post().to(api::year_end::reset),
+            )
             .route("/api/agent/new", web::post().to(api::agent::new_session))
             .route(
                 "/api/agent/{id}/start",

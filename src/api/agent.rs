@@ -356,6 +356,7 @@ pub async fn new_session(
         agent_session_id: req.resume_session_id.clone(),
         history_already_sent: false,
         artifact_dir: None,
+        profile: None,
     };
 
     data.sessions.write().unwrap().insert(session_id.clone(), session);
@@ -380,10 +381,16 @@ pub async fn start_prompt(
     let session_id = path.into_inner();
 
     // Get session info
-    let (assistant_name, cwd, model, existing_agent_session_id) = {
+    let (assistant_name, cwd, model, existing_agent_session_id, session_profile) = {
         let sessions = data.sessions.read().unwrap();
         match sessions.get(&session_id) {
-            Some(s) => (s.assistant.clone(), s.cwd.clone(), s.model.clone(), s.agent_session_id.clone()),
+            Some(s) => (
+                s.assistant.clone(),
+                s.cwd.clone(),
+                s.model.clone(),
+                s.agent_session_id.clone(),
+                s.profile.clone(),
+            ),
             None => {
                 return HttpResponse::NotFound().json(serde_json::json!({
                     "success": false,
@@ -394,12 +401,13 @@ pub async fn start_prompt(
     };
 
     log::info!(
-        "[start_prompt] session={}, assistant={}, model={}, agent_session_id={:?}, cwd={}, message_chars={}",
+        "[start_prompt] session={}, assistant={}, model={}, agent_session_id={:?}, cwd={}, profile={:?}, message_chars={}",
         session_id,
         assistant_name,
         model,
         existing_agent_session_id,
         cwd,
+        session_profile,
         req.message.chars().count()
     );
 
@@ -669,7 +677,7 @@ pub async fn start_prompt(
                 );
             });
 
-            assistant.stream_session(
+            assistant.stream_session_profiled(
                 &session_id_clone,
                 &cwd,
                 &model,
@@ -678,6 +686,7 @@ pub async fn start_prompt(
                 existing_agent_session_id.as_deref(),
                 Some(pid_callback),
                 Some(on_result_callback),
+                session_profile.as_deref(),
             )
         }).await;
 

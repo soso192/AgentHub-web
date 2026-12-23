@@ -4,7 +4,11 @@ use crate::AppState;
 pub async fn list_sessions(data: web::Data<AppState>) -> HttpResponse {
     let sessions = data.sessions.read().unwrap_or_else(|e| e.into_inner());
     let streaming = data.streaming_sessions.read().unwrap_or_else(|e| e.into_inner());
-    let mut session_list: Vec<serde_json::Value> = sessions.iter().map(|(id, session)| {
+    // 年结助手等专用画像会话有独立页签，不在普通聊天会话列表里展示。
+    let mut session_list: Vec<serde_json::Value> = sessions
+        .iter()
+        .filter(|(_, session)| session.profile.is_none())
+        .map(|(id, session)| {
         serde_json::json!({
             "id": id,
             "assistant": session.assistant,
@@ -20,7 +24,8 @@ pub async fn list_sessions(data: web::Data<AppState>) -> HttpResponse {
             // 避免每次点「继续会话」都新建一个副本（见 app.js 的 resumeSessionFromUrl）。
             "agent_session_id": session.agent_session_id,
         })
-    }).collect();
+    })
+    .collect();
 
     // Sort by modified time, newest first
     session_list.sort_by(|a, b| {

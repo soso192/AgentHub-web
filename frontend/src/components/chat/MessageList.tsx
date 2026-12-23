@@ -4,6 +4,7 @@ import { ArrowDown, MessageSquarePlus, Sparkles } from 'lucide-react';
 import type { ChatView } from '../../store/chat';
 import { cn } from '../../lib/utils';
 import { MessageItem, StreamingMessage } from './MessageItem';
+import { parseYearEndFormReply } from './YearEndRichText';
 
 interface TurnAnchor {
   id: string;
@@ -30,13 +31,25 @@ export function MessageList({
   compact = false,
   displayUserPrompt = '',
   onSuggestion,
+  emptyTitle = '开始新的对话',
+  emptyDescription = '直接输入问题开始。可以让我读代码、跑命令、排查报错，也可以同时开多个面板并行处理不同任务。',
+  suggestions,
 }: {
   view: ChatView;
   compact?: boolean;
   /** 智能开发/智能分析任务只展示表单里填写的问题描述，不展示拼接后的完整提示词。 */
   displayUserPrompt?: string;
   onSuggestion?: (text: string) => void;
+  emptyTitle?: string;
+  emptyDescription?: string;
+  suggestions?: string[];
 }) {
+  const suggestionItems = suggestions ?? [
+    '帮我看看这个项目是做什么的',
+    '检查当前工作目录的代码质量',
+    '帮我排查一个报错',
+    '生成一份实施方案',
+  ];
   const scrollerRef = useRef<HTMLDivElement>(null);
   const popupRef = useRef<HTMLDivElement>(null);
   const railCloseTimer = useRef<number | null>(null);
@@ -192,18 +205,13 @@ export function MessageList({
               <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-accent/25 bg-accent-soft text-accent">
                 <Sparkles size={24} />
               </div>
-              <h2 className="text-[18px] font-semibold text-ink">开始新的对话</h2>
+              <h2 className="text-[18px] font-semibold text-ink">{emptyTitle}</h2>
               <p className="mt-1.5 max-w-md text-[13px] leading-6 text-ink-3">
-                直接输入问题开始。可以让我读代码、跑命令、排查报错，也可以同时开多个面板并行处理不同任务。
+                {emptyDescription}
               </p>
               {onSuggestion && (
                 <div className="mt-5 flex max-w-lg flex-wrap justify-center gap-2">
-                  {[
-                    '帮我看看这个项目是做什么的',
-                    '检查当前工作目录的代码质量',
-                    '帮我排查一个报错',
-                    '生成一份实施方案',
-                  ].map((text) => (
+                  {suggestionItems.map((text) => (
                     <button
                       key={text}
                       type="button"
@@ -224,18 +232,28 @@ export function MessageList({
             </div>
           ) : (
             <div className="space-y-1 pb-2">
-              {displayMessages.map((message, index) => (
-                <MessageItem
-                  key={`${message.timestamp}-${index}`}
-                  message={message}
-                  assistant={view.assistant}
-                  turnId={message.role === 'user' ? `turn-${index}-${message.timestamp}` : undefined}
-                />
-              ))}
+              {displayMessages.map((message, index) => {
+                const next = displayMessages[index + 1];
+                const formReply =
+                  next && next.role === 'user'
+                    ? parseYearEndFormReply(next.content || '')
+                    : null;
+                return (
+                  <MessageItem
+                    key={`${message.timestamp}-${index}`}
+                    message={message}
+                    assistant={view.assistant}
+                    sessionId={view.sessionId}
+                    formReply={formReply}
+                    turnId={message.role === 'user' ? `turn-${index}-${message.timestamp}` : undefined}
+                  />
+                );
+              })}
               {(view.streaming || view.liveBlocks.length > 0 || view.error) && (
                 <StreamingMessage
                   blocks={view.liveBlocks}
                   assistant={view.assistant}
+                  sessionId={view.sessionId}
                   error={view.error}
                   streaming={view.streaming}
                 />

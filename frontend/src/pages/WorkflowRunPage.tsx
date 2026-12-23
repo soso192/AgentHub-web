@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
+  BookOpen,
   CheckCircle2,
   Download,
   FileText,
@@ -107,6 +108,12 @@ export function WorkflowRunPage() {
   const nav: NavItem[] =
     edition === 'novice'
       ? [
+          {
+            key: 'yearend',
+            label: '年结助手',
+            icon: <BookOpen size={15} />,
+            onClick: () => navigate('/?view=yearend'),
+          },
           {
             key: 'patch',
             label: '补丁检索',

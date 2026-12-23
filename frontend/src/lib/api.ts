@@ -147,6 +147,18 @@ export const api = {
     },
   },
 
+  yearEnd: {
+    session: () =>
+      request<{ success: boolean; sessionId?: string; name?: string; error?: string }>(
+        '/api/year-end/session'
+      ),
+    reset: () =>
+      request<{ success: boolean; sessionId?: string; error?: string }>(
+        '/api/year-end/reset',
+        { method: 'POST' }
+      ),
+  },
+
   agent: {
     create: (body: {
       cwd: string;

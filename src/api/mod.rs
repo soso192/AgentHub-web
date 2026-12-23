@@ -16,3 +16,4 @@ pub mod prompt_outbox;
 pub mod session_package;
 pub mod sessions;
 pub mod update;
+pub mod year_end;

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  BookOpen,
   Columns2,
   Grid2x2,
   Grid3x3,
@@ -149,6 +150,12 @@ export function ChatPage() {
     edition === 'novice'
       ? [
           {
+            key: 'yearend',
+            label: '年结助手',
+            icon: <BookOpen size={15} />,
+            onClick: () => navigate('/?view=yearend'),
+          },
+          {
             key: 'patch',
             label: '补丁检索',
             icon: <Search size={15} />,
@@ -178,6 +185,12 @@ export function ChatPage() {
               onClick: () => navigate(`/?tab=${tab.key}`),
             }))
         : [
+            {
+              key: 'yearend',
+              label: '年结助手',
+              icon: <BookOpen size={15} />,
+              onClick: () => navigate('/?tab=yearend'),
+            },
             {
               key: 'dev',
               label: '智能开发',

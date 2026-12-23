@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import {
   ArrowRightLeft,
+  BookOpen,
   Boxes,
   Bug,
   Code2,
@@ -87,6 +88,13 @@ export function buildDevTabs({
   const can = (key: string) => !menus || menus.includes(key);
 
   return [
+    {
+      key: 'yearend',
+      label: '年结助手',
+      icon: <BookOpen size={14} />,
+      // 两个版本都提供，不依赖补丁中心菜单权限。
+      visible: true,
+    },
     {
       key: 'node',
       label: edition === 'novice' ? '智能排查' : '智能开发',

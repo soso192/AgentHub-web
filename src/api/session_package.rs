@@ -642,6 +642,7 @@ pub async fn import_session(
         } else {
             None
         },
+        profile: None,
     };
 
     {

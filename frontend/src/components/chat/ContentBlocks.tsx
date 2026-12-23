@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import type { ContentBlock } from '../../lib/types';
 import { cn } from '../../lib/utils';
-import { Markdown } from '../Markdown';
+import { YearEndRichText, type SubmittedYearEndValues } from './YearEndRichText';
 import { ResultBox } from '../ResultBox';
 
 function Collapsible({
@@ -145,8 +145,25 @@ export function ToolResultBlock({ content }: { content: string }) {
   );
 }
 
-export function TextBlock({ text, streaming }: { text: string; streaming?: boolean }) {
-  return <Markdown text={text} streaming={streaming} />;
+export function TextBlock({
+  text,
+  streaming,
+  sessionId,
+  submittedValues,
+}: {
+  text: string;
+  streaming?: boolean;
+  sessionId?: string;
+  submittedValues?: SubmittedYearEndValues | null;
+}) {
+  return (
+    <YearEndRichText
+      text={text}
+      streaming={streaming}
+      sessionId={sessionId}
+      submittedValues={submittedValues}
+    />
+  );
 }
 
 type TextContentBlock = Extract<ContentBlock, { type: 'text' }>;
@@ -268,7 +285,15 @@ function ProcessGroup({
   );
 }
 
-function CollapsedRound({ round }: { round: BlockRound }) {
+function CollapsedRound({
+  round,
+  sessionId,
+  submittedValues,
+}: {
+  round: BlockRound;
+  sessionId?: string;
+  submittedValues?: SubmittedYearEndValues | null;
+}) {
   const preview = outputPreview(round.text?.text || '');
   return (
     <Collapsible
@@ -280,7 +305,11 @@ function CollapsedRound({ round }: { round: BlockRound }) {
         {round.process.length > 0 && <ProcessList blocks={round.process} />}
         {round.text && (
           <div className="rounded-lg border border-line/70 bg-surface/60 px-3 py-2">
-            <TextBlock text={round.text.text} />
+            <TextBlock
+              text={round.text.text}
+              sessionId={sessionId}
+              submittedValues={submittedValues}
+            />
           </div>
         )}
       </div>
@@ -291,9 +320,13 @@ function CollapsedRound({ round }: { round: BlockRound }) {
 export function ContentBlocks({
   blocks,
   streaming = false,
+  sessionId,
+  submittedValues,
 }: {
   blocks: ContentBlock[];
   streaming?: boolean;
+  sessionId?: string;
+  submittedValues?: SubmittedYearEndValues | null;
 }) {
   const rounds = useMemo(() => groupBlocks(blocks), [blocks]);
   let lastTextIndex = -1;
@@ -309,7 +342,14 @@ export function ContentBlocks({
       {rounds.map((round, index) => {
         // 只保留最后一段文本输出可见；它之前的「过程 + 文本」全部折叠。
         if (lastTextIndex >= 0 && index < lastTextIndex) {
-          return <CollapsedRound key={round.key} round={round} />;
+          return (
+            <CollapsedRound
+              key={round.key}
+              round={round}
+              sessionId={sessionId}
+              submittedValues={submittedValues}
+            />
+          );
         }
         // 最后一段文本之后可能还有工具调用；最后文本继续显示，后续过程实时展开。
         if (lastTextIndex >= 0 && index === lastTextIndex) {
@@ -319,7 +359,12 @@ export function ContentBlocks({
                 <ProcessGroup blocks={round.process} active={false} />
               )}
               {round.text && (
-                <TextBlock text={round.text.text} streaming={streaming} />
+                <TextBlock
+                  text={round.text.text}
+                  streaming={streaming}
+                  sessionId={sessionId}
+                  submittedValues={submittedValues}
+                />
               )}
             </div>
           );
