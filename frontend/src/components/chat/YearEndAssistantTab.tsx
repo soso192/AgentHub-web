@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
-import { BookOpen, FileText, RotateCcw } from 'lucide-react';
+import { BookOpen, Download, FileText, RotateCcw } from 'lucide-react';
 import { api } from '../../lib/api';
 import { useChatStore } from '../../store/chat';
 import { Button, ConfirmDialog, Dialog, Spinner } from '../ui';
 import { useToast } from '../ui/toast';
 import { ChatPanel } from './ChatPanel';
 import { YearEndInfoForm } from './YearEndRichText';
+import { SessionExportDialog } from './SessionExportDialog';
 
 const SUGGESTIONS = [
   '年结前需要做哪些检查和准备？',
@@ -25,6 +26,7 @@ export function YearEndAssistantTab() {
   const [error, setError] = useState<string | null>(null);
   const [resetOpen, setResetOpen] = useState(false);
   const [formOpen, setFormOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
   const [resetting, setResetting] = useState(false);
   const view = useChatStore((state) => (sessionId ? state.views[sessionId] : undefined));
   const loadSession = useChatStore((state) => state.loadSession);
@@ -109,6 +111,16 @@ export function YearEndAssistantTab() {
         {sessionId && (
           <Button
             size="sm"
+            icon={<Download size={13} />}
+            onClick={() => setExportOpen(true)}
+            title="导出年结助手会话为 .ccwebsession.zip"
+          >
+            导出会话
+          </Button>
+        )}
+        {sessionId && (
+          <Button
+            size="sm"
             icon={<FileText size={13} />}
             variant={hasMessages ? 'default' : 'primary'}
             onClick={() => setFormOpen(true)}
@@ -168,6 +180,14 @@ export function YearEndAssistantTab() {
           <YearEndInfoForm sessionId={sessionId} onSubmitted={() => setFormOpen(false)} />
         )}
       </Dialog>
+
+      <SessionExportDialog
+        open={exportOpen}
+        sessionId={sessionId}
+        sessionName="年结助手"
+        artifactDir={view?.artifactDir || undefined}
+        onClose={() => setExportOpen(false)}
+      />
 
       <ConfirmDialog
         open={resetOpen}

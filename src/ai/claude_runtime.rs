@@ -1264,6 +1264,14 @@ pub fn build_claude_command(
         cmd.env(key, value);
     }
 
+    // Unix 下给 Claude 设置独立进程组（pgid == pid），其拉起的 stdio MCP 子进程
+    // 会继承同一进程组；回收进程时可按进程组一次性杀掉 Claude 及其子进程。
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
     Ok(cmd)
 }
 

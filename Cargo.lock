@@ -561,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "cc-web"
-version = "1.0.15"
+version = "1.0.17"
 dependencies = [
  "actix-cors",
  "actix-files",

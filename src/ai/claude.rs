@@ -41,7 +41,8 @@ pub struct ClaudeAssistant {
     /// Claude Code 的查找、版本/能力校验与缓存（与 AppState 共享）。
     runtime_cache: Arc<ClaudeRuntimeCache>,
     /// 常驻 Claude 进程：cc-web session_id → 进程。每轮复用，不再重复 spawn/--resume。
-    processes: Mutex<HashMap<String, Arc<Mutex<ClaudeProcess>>>>,
+    /// 用 Arc 包一层，便于后台空闲回收线程共享同一张进程表。
+    processes: Arc<Mutex<HashMap<String, Arc<Mutex<ClaudeProcess>>>>>,
 }
 
 struct ClaudeProcess {
@@ -89,11 +90,14 @@ impl ClaudeAssistant {
             }
         };
 
+        let processes = Arc::new(Mutex::new(HashMap::new()));
+        Self::spawn_idle_reaper(Arc::clone(&processes));
+
         Self {
             sessions: RwLock::new(HashMap::new()),
             default_model,
             runtime_cache,
-            processes: Mutex::new(HashMap::new()),
+            processes,
         }
     }
 
@@ -307,8 +311,120 @@ impl ClaudeAssistant {
             .unwrap_or(true)
     }
 
+    /// 常驻 Claude 进程空闲回收阈值（秒），默认 30 分钟；`0` 表示关闭空闲回收。
+    fn idle_timeout_secs() -> u64 {
+        std::env::var("CCWEB_CLAUDE_IDLE_SECS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(1800)
+    }
+
+    /// 最多保留的常驻 Claude 进程数，默认 8；`0` 表示不限制。
+    fn max_persistent_claude() -> usize {
+        std::env::var("CCWEB_MAX_PERSISTENT_CLAUDE")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(8)
+    }
+
+    /// 后台空闲回收线程：每 60 秒扫描一次常驻进程表，回收长时间没有一轮执行的进程。
+    /// 正在执行中的进程（互斥锁被占用）会被跳过，不会误杀。
+    fn spawn_idle_reaper(processes: Arc<Mutex<HashMap<String, Arc<Mutex<ClaudeProcess>>>>>) {
+        let idle_secs = Self::idle_timeout_secs();
+        let max_processes = Self::max_persistent_claude();
+        log::info!(
+            "[claude-proc] persistent pool config: idle_timeout={}s, max_processes={}",
+            idle_secs,
+            max_processes
+        );
+        if idle_secs == 0 {
+            return;
+        }
+        let idle_timeout = std::time::Duration::from_secs(idle_secs);
+        let spawn_result = std::thread::Builder::new()
+            .name("claude-idle-reaper".to_string())
+            .spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                let mut expired: Vec<(String, u32, Arc<Mutex<ClaudeProcess>>)> = Vec::new();
+                {
+                    let mut map = processes.lock().unwrap_or_else(|e| e.into_inner());
+                    let keys: Vec<String> = map.keys().cloned().collect();
+                    for key in keys {
+                        let Some(entry) = map.get(&key).cloned() else {
+                            continue;
+                        };
+                        let expired_pid = entry.try_lock().ok().and_then(|process| {
+                            if process.last_used.elapsed() >= idle_timeout {
+                                Some(process.pid)
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(pid) = expired_pid {
+                            map.remove(&key);
+                            expired.push((key, pid, entry));
+                        }
+                    }
+                }
+                for (session_id, pid, entry) in expired {
+                    log::info!(
+                        "[claude-proc] idle reaper: kill idle session={}, pid={}, idle_timeout={}s",
+                        session_id,
+                        pid,
+                        idle_secs
+                    );
+                    Self::kill_process(&entry);
+                }
+            });
+        if let Err(error) = spawn_result {
+            log::warn!("[claude-proc] failed to spawn idle reaper thread: {}", error);
+        }
+    }
+
+    /// 常驻进程数达到上限时，按 LRU 淘汰最旧的空闲进程。
+    /// 正在执行的进程会被跳过；如果剩余进程全部正在执行，则暂不淘汰，允许临时超过上限。
+    fn evict_over_capacity(
+        &self,
+        processes: &mut HashMap<String, Arc<Mutex<ClaudeProcess>>>,
+        incoming: &str,
+    ) {
+        let max_processes = Self::max_persistent_claude();
+        if max_processes == 0 {
+            return;
+        }
+        while processes.len() >= max_processes {
+            let mut victim: Option<(String, u32, std::time::Instant, Arc<Mutex<ClaudeProcess>>)> =
+                None;
+            for (key, entry) in processes.iter() {
+                if key == incoming {
+                    continue;
+                }
+                let Ok(process) = entry.try_lock() else {
+                    continue;
+                };
+                let last_used = process.last_used;
+                let pid = process.pid;
+                drop(process);
+                if victim.as_ref().map_or(true, |(_, _, best, _)| last_used < *best) {
+                    victim = Some((key.clone(), pid, last_used, Arc::clone(entry)));
+                }
+            }
+            let Some((key, pid, _, entry)) = victim else {
+                break;
+            };
+            processes.remove(&key);
+            log::info!(
+                "[claude-proc] evict LRU session={}, pid={} (max_processes={})",
+                key,
+                pid,
+                max_processes
+            );
+            Self::kill_process(&entry);
+        }
+    }
+
     fn kill_process(process: &Arc<Mutex<ClaudeProcess>>) {
-        if let Ok(mut process) = process.lock() {
+        if let Ok(process) = process.lock() {
             #[cfg(windows)]
             {
                 use std::process::Command;
@@ -316,8 +432,22 @@ impl ClaudeAssistant {
                     .args(["/F", "/T", "/PID", &process.pid.to_string()])
                     .output();
             }
-            #[cfg(not(windows))]
+            #[cfg(unix)]
             {
+                // Unix 下按进程组杀：claude 由 build_claude_command 设置了独立进程组
+                // （pgid == pid），其拉起的 stdio MCP 子进程继承同一进程组。
+                // 负号表示向整个进程组发送信号，可连带回收 MCP 等子进程。
+                let mut process = process;
+                let pid = process.pid as libc::pid_t;
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+                let _ = process.child.kill();
+                let _ = process.child.wait();
+            }
+            #[cfg(not(any(windows, unix)))]
+            {
+                let mut process = process;
                 let _ = process.child.kill();
             }
         }
@@ -484,6 +614,10 @@ impl ClaudeAssistant {
                         || process.profile.as_deref() != profile
                     {
                         replace = true;
+                    } else {
+                        // 持有 map 锁期间刷新 last_used，避免刚要用到的常驻进程
+                        // 被空闲回收线程判定过期回收。
+                        process.last_used = std::time::Instant::now();
                     }
                 } else {
                     replace = true;
@@ -524,6 +658,7 @@ impl ClaudeAssistant {
                 Self::kill_process(&spawned);
                 current.clone()
             } else {
+                self.evict_over_capacity(&mut processes, session_id);
                 processes.insert(session_id.to_string(), spawned.clone());
                 spawned
             }
